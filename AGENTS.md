@@ -8,3 +8,9 @@ Pranav coordinates tasks and hands off Git revisions. GitHub holds the shared wo
 4. Hand off the commit link, purpose, commands run, observed output, untested assumptions and next action. Link evidence to the revision that produced it. Distinguish a planned test from a measured result.
 
 Keep experiments isolated with synthetic subscribers. Use a restricted action interface. Separate the phone-side measurement from Guard and Sentinel. Retain negative results and explain excluded trials.
+
+## Writing and attribution
+
+Use concise technical language in documentation and commit messages. Omit optional tool branding and automated sign-offs. Preserve authorship, required credits and the model details needed to reproduce experiments.
+
+For submissions, check the venue's current rules. Under [IEEE's author guidance](https://open.ieee.org/author-guidelines-for-artificial-intelligence-ai-generated-text/), identify the system, affected sections and extent of generated content in the acknowledgments when a paper includes generated text, figures, images or code. Keep that statement brief and accurate.
