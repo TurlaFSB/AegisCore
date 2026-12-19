@@ -14,7 +14,7 @@
 #              1 a check failed
 #              2 a precondition failed (not a git work tree, dirty tree,
 #                Docker unavailable)
-#              3 checks passed but cleanup left Docker resources behind
+#              3 checks passed but cleanup failed or could not be verified
 #
 # A dirty working tree is refused unless AEGIS_ALLOW_DIRTY=1, in which case the
 # run is recorded as dirty.
@@ -66,10 +66,12 @@ if [[ "$tree_state" == dirty ]]; then
     git diff HEAD >"$run_dir/dirty.diff"
 fi
 
+# An errexit can unwind function locals before the pipeline's EXIT trap runs.
+checks="$run_dir/checks.txt"
+label="aegis.preflight=$run_id"
+
 run_checks() {
     set -Eeuo pipefail
-    local checks="$run_dir/checks.txt"
-    local label="aegis.preflight=$run_id"
     : >"$checks"
 
     pass() {
@@ -107,7 +109,6 @@ run_checks() {
         if ((failed)); then
             echo "CLEANUP FAILED" >&2
             echo "FAIL cleanup" >>"$checks"
-            ((rc == 0)) && rc=3
         else
             echo "CLEANUP OK"
             echo "PASS cleanup" >>"$checks"
@@ -287,10 +288,16 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as client:
     print("PASS: SCTP request and response between containers")
 PY
 
+    local wait_rc
     server_rc=$(timeout 20 docker wait "$server") || {
-        echo "the SCTP server container did not exit within 20 seconds" >&2
+        wait_rc=$?
+        if ((wait_rc == 124)); then
+            echo "the SCTP server container did not exit within 20 seconds" >&2
+        else
+            echo "docker wait failed with status $wait_rc" >&2
+        fi
         docker logs "$server" >&2 || true
-        exit 1
+        exit "$wait_rc"
     }
     if [[ "$server_rc" != 0 ]]; then
         echo "the SCTP server container exited with status $server_rc" >&2
@@ -306,8 +313,16 @@ PY
 
 set +e
 run_checks 2>&1 | tee "$run_dir/preflight.log"
-rc=${PIPESTATUS[0]}
+raw_status=${PIPESTATUS[0]}
 set -e
+
+# A check may itself return 3. Reserve public status 3 for cleanup alone.
+rc=0
+if ((raw_status != 0)); then
+    rc=1
+elif ! grep -Fxq 'PASS cleanup' "$checks"; then
+    rc=3
+fi
 
 ended_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if ((rc == 0)); then overall=PASS; else overall=FAIL; fi
@@ -320,6 +335,7 @@ if ((rc == 0)); then overall=PASS; else overall=FAIL; fi
     echo "script_sha256=$script_sha"
     echo "started_at_utc=$started_at"
     echo "ended_at_utc=$ended_at"
+    echo "raw_status=$raw_status"
     echo "exit_code=$rc"
     echo "overall=$overall"
     echo "--- checks ---"
