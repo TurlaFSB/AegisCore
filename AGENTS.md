@@ -1,16 +1,22 @@
 # Working together
 
-Pranav coordinates tasks and hands off Git revisions. GitHub holds the shared work. Each tool sees only what its session can access.
+Pranav coordinates the work. Agree on one writer, a small change and an acceptance check before starting. Review each pushed change before the next task begins.
 
-1. Read the current README, protocol and relevant code. Check the latest remote commit and any local changes before editing. Agree on one writer per task. Preserve other contributors' work.
-2. ChatGPT or Claude can implement and push a focused change. Use a branch for concurrent work. Review the other writer's exact diff against its parent. Report concrete findings with paths, impact and a reproduction step. Never force-push shared history.
-3. Pranav or Antigravity can run laptop-dependent checks from the repository root. Confirm the revision and record local changes. Antigravity can run a local model when an experiment needs it. Record the model identifier, settings and input version. Keep credentials and raw local data private.
-4. Hand off the commit link, purpose, commands run, observed output, untested assumptions and next action. Link evidence to the revision that produced it. Distinguish a planned test from a measured result.
+## Publishing a change
 
-Keep experiments isolated with synthetic subscribers. Use a restricted action interface. Separate the phone-side measurement from Guard and Sentinel. Retain negative results and explain excluded trials.
+1. Fetch `origin/dev`. Read the current README, evaluation protocol and relevant code. Check local changes and record the starting commit.
+2. Work on `dev` only. Preserve other contributors' changes and keep each commit focused. Do not create additional branches or modify `main`.
+3. Run the relevant checks and inspect the full diff. Fetch again before publishing. If the remote head moved, inspect the intervening changes, reconcile them and repeat the checks.
+4. Push directly to `dev` as a normal fast-forward. Never force-push. Verify the published commit and share its link, purpose, commands, observed output, untested assumptions and next action.
 
-## Writing and attribution
+## Independent review
 
-Use concise technical language in documentation and commit messages. Omit optional tool branding and automated sign-offs. Preserve authorship, required credits and the model details needed to reproduce experiments.
+Review the exact change against its parent. For a multi-commit handoff, also inspect the full range. Identify the strongest simpler alternative to a proposed design and state what evidence would distinguish it. Give a file and line, impact and reproduction step for each defect. Record disagreements and resolve them with evidence. A correction goes into a new commit.
 
-For submissions, check the venue's current rules. Under [IEEE's author guidance](https://open.ieee.org/author-guidelines-for-artificial-intelligence-ai-generated-text/), identify the system, affected sections and extent of generated content in the acknowledgments when a paper includes generated text, figures, images or code. Keep that statement brief and accurate.
+## Experiments and publication
+
+Run laptop-dependent checks from the repository root. Confirm the revision and record local changes. Link each result to the run ID and revision that produced it. Distinguish planned tests from measured results.
+
+Keep experiments isolated with synthetic subscribers. Use a restricted action interface. Separate phone-side measurement from Guard and Sentinel. Retain negative results and explain excluded trials. Keep credentials and raw local data private.
+
+Write concise technical documentation. Preserve authorship, required credits and the model identifiers, settings and input versions needed to reproduce experiments. Omit optional branding and automated sign-offs. Keep a private contribution record for the paper or report and check the venue's disclosure requirements before submission. For IEEE submissions, consult the [author guidance](https://open.ieee.org/author-guidelines-for-artificial-intelligence-ai-generated-text/).
