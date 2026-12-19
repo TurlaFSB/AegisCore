@@ -75,10 +75,10 @@ record_untracked() {
     git ls-files --others --exclude-standard -z |
         while IFS= read -r -d '' path; do
             if [[ -L $path ]]; then
-                kind=link
+                kind="link"
                 digest=$(readlink -n -- "$path" | sha256sum) || return 1
             elif [[ -f $path ]]; then
-                kind=file
+                kind="file"
                 digest=$(sha256sum <"$path") || return 1
             else
                 printf 'Cannot fingerprint %q\n' "$path" >&2
@@ -111,6 +111,7 @@ run_checks() {
         echo "INFO $1" >>"$checks"
     }
 
+    # shellcheck disable=SC2329  # Called by the EXIT trap's cleanup function.
     remove_labeled() {
         local kind=$1 ids id remaining failed=0
         local -a list remove
@@ -173,6 +174,7 @@ run_checks() {
 
     echo "== Host fingerprint =="
     local os_pretty wsl mem_kb
+    # shellcheck disable=SC1091  # Host-provided metadata, outside this repository.
     os_pretty=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}") || os_pretty=unknown
     if grep -qi microsoft /proc/version 2>/dev/null; then wsl=yes; else wsl=no; fi
     mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null) || mem_kb=unknown
