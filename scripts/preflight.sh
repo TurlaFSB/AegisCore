@@ -198,8 +198,10 @@ run_checks() {
     }
     pass "Docker Compose available"
 
+    # Include a possible cold-cache pull in the deadline for each invocation.
+    local -a run=(timeout --kill-after=5s 300s docker run)
     echo "== Checking TUN creation and packet round trip =="
-    docker run --rm -i --label "$label" --network none --cap-add NET_ADMIN --device /dev/net/tun "$image" python - <<'PY'
+    "${run[@]}" --rm -i --label "$label" --network none --cap-add NET_ADMIN --device /dev/net/tun "$image" python - <<'PY'
 import fcntl
 import select
 import socket
@@ -294,7 +296,7 @@ PY
     local network="aegis-preflight-$nonce"
     local server logs attempt server_rc
     docker network create --internal --label "$label" "$network" >/dev/null
-    server=$(docker run -d --label "$label" --network "$network" --network-alias receiver "$image" python -u -c '
+    server=$("${run[@]}" -d --label "$label" --network "$network" --network-alias receiver "$image" python -u -c '
 import socket
 
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as listener:
@@ -323,7 +325,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as listener:
         sleep 0.25
     done
 
-    docker run --rm -i --label "$label" --network "$network" "$image" python - <<'PY'
+    "${run[@]}" --rm -i --label "$label" --network "$network" "$image" python - <<'PY'
 import socket
 
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as client:
@@ -336,7 +338,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as client:
 PY
 
     local wait_rc
-    server_rc=$(timeout 20 docker wait "$server") || {
+    server_rc=$(timeout --kill-after=5s 20s docker wait "$server") || {
         wait_rc=$?
         if ((wait_rc == 124)); then
             echo "the SCTP server container did not exit within 20 seconds" >&2
