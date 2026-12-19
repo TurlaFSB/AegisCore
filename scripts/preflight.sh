@@ -1,36 +1,252 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# AegisCore container-networking preflight.
+#
+# Checks that Docker can create a TUN device and move a packet through it,
+# and that two containers on a private network can exchange an SCTP message.
+# It does not start Open5GS or UERANSIM.
+#
+# Run from anywhere inside the repository: bash scripts/preflight.sh
+# Evidence is written to runs/<run-id>/ (gitignored): preflight.log,
+# checks.txt, summary.txt, SHA256SUMS, and git-status.txt plus dirty.diff
+# when the working tree is not clean.
+#
+# Exit status: 0 all checks passed and cleanup succeeded
+#              1 a check failed
+#              2 a precondition failed (not a git work tree, dirty tree,
+#                Docker unavailable)
+#              3 checks passed but cleanup left Docker resources behind
+#
+# A dirty working tree is refused unless AEGIS_ALLOW_DIRTY=1, in which case the
+# run is recorded as dirty.
+set -Eeuo pipefail
 
 image=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
-echo "Git revision: $(git rev-parse --short HEAD)"
-docker compose version
-docker info --format 'Engine: {{.ServerVersion}} Kernel: {{.KernelVersion}}'
-echo "Checking TUN creation"
-docker run --rm -i --network none --cap-add NET_ADMIN --device /dev/net/tun "$image" python - <<'PY'
-import fcntl
-import struct
 
-TUNSETIFF = 0x400454CA  # Linux x86-64
+die() {
+    echo "ERROR: $*" >&2
+    exit 2
+}
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || die "cannot resolve the script directory"
+repo_root=$(git -C "$script_dir" rev-parse --show-toplevel) || die "the script is not inside a git work tree"
+[[ -f "$repo_root/scripts/preflight.sh" ]] || die "unexpected repository layout under $repo_root"
+cd "$repo_root"
+
+for tool in docker sha256sum timeout; do
+    command -v "$tool" >/dev/null || die "$tool is not installed"
+done
+
+git_sha=$(git rev-parse HEAD) || die "git rev-parse HEAD failed"
+git_branch=$(git rev-parse --abbrev-ref HEAD) || die "git rev-parse --abbrev-ref HEAD failed"
+git_status=$(git status --porcelain=v1) || die "git status failed"
+script_sha=$(sha256sum scripts/preflight.sh) || die "cannot hash the script"
+script_sha=${script_sha%% *}
+
+tree_state=clean
+if [[ -n "$git_status" ]]; then
+    tree_state=dirty
+    if [[ "${AEGIS_ALLOW_DIRTY:-0}" != 1 ]]; then
+        echo "ERROR: the working tree has uncommitted changes:" >&2
+        printf '%s\n' "$git_status" >&2
+        echo "Commit or stash them, or rerun with AEGIS_ALLOW_DIRTY=1 to record a dirty run." >&2
+        exit 2
+    fi
+fi
+
+docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
+
+started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+run_id="preflight-$stamp-$$"
+run_dir="runs/$run_id"
+mkdir -p runs
+mkdir "$run_dir"
+if [[ "$tree_state" == dirty ]]; then
+    printf '%s\n' "$git_status" >"$run_dir/git-status.txt"
+    git diff HEAD >"$run_dir/dirty.diff"
+fi
+
+run_checks() {
+    set -Eeuo pipefail
+    local checks="$run_dir/checks.txt"
+    local label="aegis.preflight=$run_id"
+    : >"$checks"
+
+    pass() {
+        echo "PASS: $1"
+        echo "PASS $1" >>"$checks"
+    }
+    info() {
+        echo "INFO: $1"
+        echo "INFO $1" >>"$checks"
+    }
+
+    # shellcheck disable=SC2329  # invoked through the EXIT trap below
+    cleanup() {
+        local rc=$?
+        local failed=0 id leftover
+        trap - ERR
+        set +e
+        for id in $(docker ps -aq --filter "label=$label"); do
+            docker rm -f "$id" >/dev/null 2>&1 || {
+                echo "Cleanup failed for container $id" >&2
+                failed=1
+            }
+        done
+        for id in $(docker network ls -q --filter "label=$label"); do
+            docker network rm "$id" >/dev/null 2>&1 || {
+                echo "Cleanup failed for network $id" >&2
+                failed=1
+            }
+        done
+        leftover="$(docker ps -aq --filter "label=$label")$(docker network ls -q --filter "label=$label")"
+        if [[ -n "$leftover" ]]; then
+            echo "Resources labelled $label remain after cleanup" >&2
+            failed=1
+        fi
+        if ((failed)); then
+            echo "CLEANUP FAILED" >&2
+            echo "FAIL cleanup" >>"$checks"
+            ((rc == 0)) && rc=3
+        else
+            echo "CLEANUP OK"
+            echo "PASS cleanup" >>"$checks"
+        fi
+        exit "$rc"
+    }
+    trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+    trap cleanup EXIT
+
+    echo "== Run =="
+    echo "run_id=$run_id"
+    echo "git_sha=$git_sha"
+    echo "git_branch=$git_branch"
+    echo "tree_state=$tree_state"
+    echo "script_sha256=$script_sha"
+    echo "started_at_utc=$started_at"
+
+    echo "== Host fingerprint =="
+    local os_pretty wsl mem_kb
+    os_pretty=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}") || os_pretty=unknown
+    if grep -qi microsoft /proc/version 2>/dev/null; then wsl=yes; else wsl=no; fi
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null) || mem_kb=unknown
+    echo "os=$os_pretty"
+    echo "arch=$(uname -m)"
+    echo "kernel=$(uname -r)"
+    echo "wsl=$wsl"
+    echo "cpus=$(nproc 2>/dev/null || echo unknown)"
+    echo "mem_total_kb=${mem_kb:-unknown}"
+    echo "docker_context=$(docker context show 2>/dev/null || echo unavailable)"
+    echo "docker_version=$(docker version --format 'client={{.Client.Version}} server={{.Server.Version}}' 2>/dev/null || echo unavailable)"
+    echo "docker_compose=$(docker compose version --short 2>/dev/null || echo unavailable)"
+    echo "docker_info=$(docker info --format 'engine={{.ServerVersion}} kernel={{.KernelVersion}} os="{{.OperatingSystem}}" cgroup={{.CgroupVersion}} storage={{.Driver}} ncpu={{.NCPU}} mem={{.MemTotal}}' 2>/dev/null || echo unavailable)"
+    echo "sctp_in_proc_net_protocols=$(grep -ci sctp /proc/net/protocols 2>/dev/null || true)"
+    echo "ip_forward=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo unavailable)"
+    echo "dev_net_tun=$([[ -c /dev/net/tun ]] && echo present || echo missing)"
+    echo "(kernel fields above describe this shell's kernel; see docker_info for the engine's)"
+    docker compose version >/dev/null 2>&1 || {
+        echo "docker compose is required but not available" >&2
+        exit 1
+    }
+    pass "Docker Compose available"
+
+    echo "== Checking TUN creation and packet round trip =="
+    docker run --rm -i --label "$label" --network none --cap-add NET_ADMIN --device /dev/net/tun "$image" python - <<'PY'
+import fcntl
+import select
+import socket
+import struct
+import time
+
+# ioctl numbers use the asm-generic encoding (x86-64 and arm64).
+TUNSETIFF = 0x400454CA
+SIOCGIFFLAGS = 0x8913
+SIOCSIFFLAGS = 0x8914
+SIOCSIFADDR = 0x8916
+SIOCSIFNETMASK = 0x891C
 IFF_TUN = 0x0001
 IFF_NO_PI = 0x1000
-with open("/dev/net/tun", "r+b", buffering=0) as tun:
-    request = struct.pack("16sH22x", b"aegis0", IFF_TUN | IFF_NO_PI)
-    fcntl.ioctl(tun, TUNSETIFF, request)
-    print("PASS: TUN interface created")
-PY
+IFF_UP = 0x0001
+NAME = b"aegis0"
+LOCAL = "10.250.0.1"
+PEER = "10.250.0.2"
 
-echo "Checking SCTP between containers"
-network="aegis-preflight-$$-$RANDOM"
-server=""
-cleanup() {
-    if [[ -n "$server" ]]; then
-        docker rm -f "$server" >/dev/null || echo "Cleanup failed for $server" >&2
-    fi
-    docker network rm "$network" >/dev/null || echo "Cleanup failed for $network" >&2
-}
-docker network create --internal "$network" >/dev/null
-trap cleanup EXIT
-server=$(docker run -d --network "$network" --network-alias receiver "$image" python -u -c '
+
+def flags_request(flags):
+    return struct.pack("16sH22x", NAME, flags)
+
+
+def address_request(address):
+    return struct.pack("16sHH4s16x", NAME, socket.AF_INET, 0, socket.inet_aton(address))
+
+
+def ip_checksum(header):
+    total = sum(struct.unpack("!10H", header))
+    total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+with open("/dev/net/tun", "r+b", buffering=0) as tun:
+    fcntl.ioctl(tun, TUNSETIFF, flags_request(IFF_TUN | IFF_NO_PI))
+    print("PASS: TUN interface created")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+        fcntl.ioctl(control, SIOCSIFADDR, address_request(LOCAL))
+        fcntl.ioctl(control, SIOCSIFNETMASK, address_request("255.255.255.0"))
+        current = fcntl.ioctl(control, SIOCGIFFLAGS, flags_request(0))
+        flags = struct.unpack("16sH", current[:18])[1]
+        fcntl.ioctl(control, SIOCSIFFLAGS, flags_request(flags | IFF_UP))
+
+    # Kernel to TUN: a datagram sent to the peer address must appear on the device.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind((LOCAL, 0))
+        sender.sendto(b"aegis-out", (PEER, 9))
+    deadline = time.monotonic() + 5
+    seen = False
+    while time.monotonic() < deadline and not seen:
+        ready, _, _ = select.select([tun], [], [], 0.5)
+        if not ready:
+            continue
+        packet = tun.read(2048)
+        # Other traffic such as IPv6 neighbour discovery can appear first; skip it.
+        if (
+            len(packet) >= 20
+            and packet[0] >> 4 == 4
+            and packet[9] == 17
+            and packet[12:16] == socket.inet_aton(LOCAL)
+            and packet[16:20] == socket.inet_aton(PEER)
+            and packet.endswith(b"aegis-out")
+        ):
+            seen = True
+    if not seen:
+        raise RuntimeError("the datagram sent to the peer did not appear on the TUN device")
+
+    # TUN to kernel: a packet written to the device must reach a local socket.
+    payload = b"aegis-in"
+    udp = struct.pack("!HHHH", 40000, 40001, 8 + len(payload), 0) + payload
+    header = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0, 20 + len(udp), 0, 0x4000, 64, 17, 0,
+        socket.inet_aton(PEER), socket.inet_aton(LOCAL),
+    )
+    header = header[:10] + struct.pack("!H", ip_checksum(header)) + header[12:]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind((LOCAL, 40001))
+        receiver.settimeout(5)
+        tun.write(header + udp)
+        data, source = receiver.recvfrom(2048)
+    if data != payload or source[0] != PEER:
+        raise RuntimeError("unexpected datagram received from the TUN device")
+    print("PASS: TUN packet round trip (kernel to device and device to kernel)")
+PY
+    pass "TUN interface created and packet round trip"
+
+    echo "== Checking SCTP between containers =="
+    local network="aegis-preflight-$$-$RANDOM"
+    local server logs attempt server_rc
+    docker network create --internal --label "$label" "$network" >/dev/null
+    server=$(docker run -d --label "$label" --network "$network" --network-alias receiver "$image" python -u -c '
 import socket
 
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as listener:
@@ -46,19 +262,20 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as listener:
         connection.sendall(b"A")
 ')
 
-for attempt in {1..40}; do
-    if docker logs "$server" 2>&1 | grep -qx READY; then
-        break
-    fi
-    if [[ $(docker inspect -f '{{.State.Running}}' "$server") != true || $attempt == 40 ]]; then
-        docker logs "$server"
-        echo "SCTP listener failed to start" >&2
-        exit 1
-    fi
-    sleep 0.25
-done
+    for attempt in {1..40}; do
+        logs=$(docker logs "$server" 2>&1) || true
+        if [[ $'\n'"$logs"$'\n' == *$'\nREADY\n'* ]]; then
+            break
+        fi
+        if [[ $(docker inspect -f '{{.State.Running}}' "$server") != true || $attempt == 40 ]]; then
+            printf '%s\n' "$logs"
+            echo "SCTP listener failed to start" >&2
+            exit 1
+        fi
+        sleep 0.25
+    done
 
-docker run --rm -i --network "$network" "$image" python - <<'PY'
+    docker run --rm -i --label "$label" --network "$network" "$image" python - <<'PY'
 import socket
 
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as client:
@@ -69,3 +286,47 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132) as client:
         raise RuntimeError("Unexpected SCTP response")
     print("PASS: SCTP request and response between containers")
 PY
+
+    server_rc=$(timeout 20 docker wait "$server") || {
+        echo "the SCTP server container did not exit within 20 seconds" >&2
+        docker logs "$server" >&2 || true
+        exit 1
+    }
+    if [[ "$server_rc" != 0 ]]; then
+        echo "the SCTP server container exited with status $server_rc" >&2
+        docker logs "$server" >&2 || true
+        exit 1
+    fi
+    pass "SCTP request and response between containers, server exited 0"
+
+    local image_id
+    image_id=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || image_id=unavailable
+    info "image=$image image_id=$image_id"
+}
+
+set +e
+run_checks 2>&1 | tee "$run_dir/preflight.log"
+rc=${PIPESTATUS[0]}
+set -e
+
+ended_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if ((rc == 0)); then overall=PASS; else overall=FAIL; fi
+{
+    echo "run_id=$run_id"
+    echo "git_sha=$git_sha"
+    echo "git_branch=$git_branch"
+    echo "tree_state=$tree_state"
+    echo "allow_dirty=${AEGIS_ALLOW_DIRTY:-0}"
+    echo "script_sha256=$script_sha"
+    echo "started_at_utc=$started_at"
+    echo "ended_at_utc=$ended_at"
+    echo "exit_code=$rc"
+    echo "overall=$overall"
+    echo "--- checks ---"
+    cat "$run_dir/checks.txt"
+} >"$run_dir/summary.txt"
+sums=$(cd "$run_dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum)
+printf '%s\n' "$sums" >"$run_dir/SHA256SUMS"
+
+echo "Preflight $overall (exit $rc). Evidence: $run_dir"
+exit "$rc"
