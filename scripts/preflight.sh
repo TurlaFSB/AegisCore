@@ -11,7 +11,7 @@
 # when the working tree is not clean.
 #
 # Exit status: 0 all checks passed and cleanup succeeded
-#              1 a check failed
+#              1 a check or evidence capture failed
 #              2 a precondition failed (not a git work tree, dirty tree,
 #                Docker unavailable)
 #              3 checks passed but cleanup failed or could not be verified
@@ -332,37 +332,42 @@ PY
 }
 
 set +e
-run_checks 2>&1 | tee "$run_dir/preflight.log"
-raw_status=${PIPESTATUS[0]}
+run_checks 2>&1 | tee --output-error=warn "$run_dir/preflight.log"
+pipeline_status=("${PIPESTATUS[@]}")
 set -e
+raw_status=${pipeline_status[0]}
+tee_status=${pipeline_status[1]}
 
 # A check may itself return 3. Reserve public status 3 for cleanup alone.
 rc=0
-if ((raw_status != 0)); then
+if ((raw_status != 0 || tee_status != 0)); then
     rc=1
 elif ! grep -Fxq 'PASS cleanup' "$checks"; then
     rc=3
 fi
 
-ended_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ended_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
 if ((rc == 0)); then overall=PASS; else overall=FAIL; fi
-{
-    echo "run_id=$run_id"
-    echo "git_sha=$git_sha"
-    echo "git_branch=$git_branch"
-    echo "tree_state=$tree_state"
-    echo "allow_dirty=${AEGIS_ALLOW_DIRTY:-0}"
-    echo "script_sha256=$script_sha"
-    echo "started_at_utc=$started_at"
-    echo "ended_at_utc=$ended_at"
-    echo "raw_status=$raw_status"
-    echo "exit_code=$rc"
-    echo "overall=$overall"
-    echo "--- checks ---"
-    cat "$run_dir/checks.txt"
-} >"$run_dir/summary.txt"
-sums=$(cd "$run_dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum)
-printf '%s\n' "$sums" >"$run_dir/SHA256SUMS"
+write_summary() {
+    printf '%s\n' \
+        "run_id=$run_id" "git_sha=$git_sha" "git_branch=$git_branch" \
+        "tree_state=$tree_state" "allow_dirty=${AEGIS_ALLOW_DIRTY:-0}" \
+        "script_sha256=$script_sha" "started_at_utc=$started_at" "ended_at_utc=$ended_at" \
+        "raw_status=$raw_status" "tee_status=$tee_status" "exit_code=$rc" \
+        "overall=$overall" "--- checks ---" || return 1
+    cat "$checks"
+}
+
+if ! write_summary >"$run_dir/summary.txt" ||
+   ! sums=$(cd "$run_dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum) ||
+   ! printf '%s\n' "$sums" >"$run_dir/SHA256SUMS"; then
+    echo "ERROR: incomplete evidence in $run_dir" >&2
+    rc=1
+    overall=FAIL
+    rm -f -- "$run_dir/SHA256SUMS"
+    write_summary >"$run_dir/summary.txt" || echo "Could not save summary" >&2
+    exit 1
+fi
 
 echo "Preflight $overall (exit $rc). Evidence: $run_dir"
 exit "$rc"
