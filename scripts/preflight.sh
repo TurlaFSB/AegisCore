@@ -57,7 +57,10 @@ docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
 
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-run_id="preflight-$stamp-$$"
+# PIDs and timestamps can coincide across clients of the same Docker daemon.
+nonce=$(cat /proc/sys/kernel/random/uuid) || die "cannot allocate a unique run label"
+[[ $nonce =~ ^[0-9a-f-]{36}$ ]] || die "invalid run nonce"
+run_id="preflight-$stamp-$nonce"
 run_dir="runs/$run_id"
 mkdir -p runs
 mkdir "$run_dir"
@@ -83,29 +86,46 @@ run_checks() {
         echo "INFO $1" >>"$checks"
     }
 
+    remove_labeled() {
+        local kind=$1 ids id remaining failed=0
+        local -a list remove
+        if [[ $kind == container ]]; then
+            list=(docker ps -aq)
+            remove=(docker rm -f)
+        else
+            list=(docker network ls -q)
+            remove=(docker network rm)
+        fi
+        list+=(--no-trunc --filter "label=$label")
+        if ! ids=$("${list[@]}"); then
+            echo "Cannot list $kind resources for $label" >&2
+            return 1
+        fi
+        while IFS= read -r id; do
+            [[ -n $id ]] || continue
+            if [[ ! $id =~ ^[0-9a-f]{64}$ ]]; then
+                echo "Refusing unexpected $kind ID for $label" >&2
+                failed=1
+            elif ! "${remove[@]}" "$id" >/dev/null; then
+                echo "Cleanup failed for $kind $id" >&2
+                failed=1
+            fi
+        done <<<"$ids"
+        if ! remaining=$("${list[@]}") || [[ -n $remaining ]]; then
+            echo "Cannot confirm removal of $kind resources for $label" >&2
+            failed=1
+        fi
+        return "$failed"
+    }
+
     # shellcheck disable=SC2329  # invoked through the EXIT trap below
     cleanup() {
         local rc=$?
-        local failed=0 id leftover
+        local failed=0
         trap - ERR
         set +e
-        for id in $(docker ps -aq --filter "label=$label"); do
-            docker rm -f "$id" >/dev/null 2>&1 || {
-                echo "Cleanup failed for container $id" >&2
-                failed=1
-            }
-        done
-        for id in $(docker network ls -q --filter "label=$label"); do
-            docker network rm "$id" >/dev/null 2>&1 || {
-                echo "Cleanup failed for network $id" >&2
-                failed=1
-            }
-        done
-        leftover="$(docker ps -aq --filter "label=$label")$(docker network ls -q --filter "label=$label")"
-        if [[ -n "$leftover" ]]; then
-            echo "Resources labelled $label remain after cleanup" >&2
-            failed=1
-        fi
+        remove_labeled container || failed=1
+        remove_labeled network || failed=1
         if ((failed)); then
             echo "CLEANUP FAILED" >&2
             echo "FAIL cleanup" >>"$checks"
@@ -244,7 +264,7 @@ PY
     pass "TUN interface created and packet round trip"
 
     echo "== Checking SCTP between containers =="
-    local network="aegis-preflight-$$-$RANDOM"
+    local network="aegis-preflight-$nonce"
     local server logs attempt server_rc
     docker network create --internal --label "$label" "$network" >/dev/null
     server=$(docker run -d --label "$label" --network "$network" --network-alias receiver "$image" python -u -c '
