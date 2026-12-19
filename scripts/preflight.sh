@@ -7,8 +7,8 @@
 #
 # Run from anywhere inside the repository: bash scripts/preflight.sh
 # Evidence is written to runs/<run-id>/ (gitignored): preflight.log,
-# checks.txt, summary.txt, SHA256SUMS, and git-status.txt plus dirty.diff
-# when the working tree is not clean.
+# checks.txt, summary.txt, SHA256SUMS, plus git-status.txt, dirty.diff and
+# untracked.sha256 for a dirty working tree.
 #
 # Exit status: 0 all checks passed and cleanup succeeded
 #              1 a check or evidence capture failed
@@ -27,10 +27,12 @@ die() {
     exit 2
 }
 
+unset CDPATH
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || die "cannot resolve the script directory"
 repo_root=$(git -C "$script_dir" rev-parse --show-toplevel) || die "the script is not inside a git work tree"
-[[ -f "$repo_root/scripts/preflight.sh" ]] || die "unexpected repository layout under $repo_root"
-cd "$repo_root"
+[[ ${BASH_SOURCE[0]} -ef "$repo_root/scripts/preflight.sh" ]] || die "unexpected script path under $repo_root"
+cd "$repo_root" || die "cannot open the repository root"
+[[ ${AEGIS_ALLOW_DIRTY:-0} =~ ^[01]$ ]] || die "AEGIS_ALLOW_DIRTY must be 0 or 1"
 
 for tool in docker sha256sum timeout; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
@@ -38,7 +40,7 @@ done
 
 git_sha=$(git rev-parse HEAD) || die "git rev-parse HEAD failed"
 git_branch=$(git rev-parse --abbrev-ref HEAD) || die "git rev-parse --abbrev-ref HEAD failed"
-git_status=$(git status --porcelain=v1) || die "git status failed"
+git_status=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none) || die "git status failed"
 script_sha=$(sha256sum scripts/preflight.sh) || die "cannot hash the script"
 script_sha=${script_sha%% *}
 
@@ -55,18 +57,41 @@ fi
 
 docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
 
-started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-stamp=$(date -u +%Y%m%dT%H%M%SZ)
+started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || die "cannot read start time"
+stamp=$(date -u +%Y%m%dT%H%M%SZ) || die "cannot timestamp the run"
 # PIDs and timestamps can coincide across clients of the same Docker daemon.
 nonce=$(cat /proc/sys/kernel/random/uuid) || die "cannot allocate a unique run label"
 [[ $nonce =~ ^[0-9a-f-]{36}$ ]] || die "invalid run nonce"
 run_id="preflight-$stamp-$nonce"
 run_dir="runs/$run_id"
-mkdir -p runs
-mkdir "$run_dir"
+[[ ! -L runs ]] || die "runs must not redirect evidence through a symlink"
+git check-ignore -q -- "$run_dir/" || die "run directory must be gitignored"
+mkdir -p runs || die "cannot create runs"
+mkdir -m 700 "$run_dir" || die "cannot create $run_dir"
+
+# Hash link text rather than following a link outside the working tree.
+record_untracked() {
+    local path kind digest
+    git ls-files --others --exclude-standard -z |
+        while IFS= read -r -d '' path; do
+            if [[ -L $path ]]; then
+                kind=link
+                digest=$(readlink -n -- "$path" | sha256sum) || return 1
+            elif [[ -f $path ]]; then
+                kind=file
+                digest=$(sha256sum <"$path") || return 1
+            else
+                printf 'Cannot fingerprint %q\n' "$path" >&2
+                return 1
+            fi
+            printf '%s %s %q\n' "${digest%% *}" "$kind" "$path" || return 1
+        done
+}
+
 if [[ "$tree_state" == dirty ]]; then
-    printf '%s\n' "$git_status" >"$run_dir/git-status.txt"
-    git diff HEAD >"$run_dir/dirty.diff"
+    printf '%s\n' "$git_status" >"$run_dir/git-status.txt" || die "cannot save git status"
+    git diff --binary --no-ext-diff --no-textconv HEAD >"$run_dir/dirty.diff" || die "cannot save diff"
+    record_untracked >"$run_dir/untracked.sha256" || die "cannot fingerprint untracked files"
 fi
 
 # An errexit can unwind function locals before the pipeline's EXIT trap runs.
