@@ -2,24 +2,170 @@
 
 **Pre- and post-execution state assurance for AI-managed 5G cores**
 
-Can the same authorized operation be safe in one network state and disruptive in another? We plan to measure the effect on synthetic subscribers in an isolated Open5GS and UERANSIM lab. The goal is to quantify when a pre-execution check prevents harm and when a post-execution check detects a missed disruption.
+Can the same authorized maintenance request interrupt service in one network state and complete safely in another?
 
-## Start here
+AegisCore studies that question from the subscriber's point of view. The proposed system checks session dependencies before a change, looks for inconsistent network state afterward, and measures what happened to each simulated phone independently.
 
-The [first WSL 2 run](RESULTS.md) passed both container networking checks. To repeat them on Linux or Ubuntu on WSL 2, start Docker with Compose available and run this from the repository root.
+[Quick start](#quick-start) · [Run evidence](#run-evidence) · [Architecture](#planned-architecture) · [Experiment design](#experiment-design) · [Results](RESULTS.md)
+
+> **Research status** — The container networking preflight is runnable on `dev`. The 5G deployment, decision policies and phone-side measurements are planned. A passing preflight establishes host prerequisites only.
+
+## What works today
+
+| Capability | Status | Evidence or acceptance criterion |
+|---|---|---|
+| Container networking | Implemented | The [preflight](scripts/preflight.sh) checks Compose, bidirectional packet transfer through a virtual network interface (TUN) and an SCTP exchange between containers. |
+| 5G control plane | Next milestone | A simulated base station completes NG Setup with the Access and Mobility Management Function (AMF). |
+| Subscriber connectivity | Planned | A phone registers, establishes a data session and reaches a local endpoint through its tunnel after a clean restart. |
+| Management assurance | Planned | Compare prevention, detection and completed maintenance against simpler policies using matched requests. |
+
+The [results ledger](RESULTS.md) records the original WSL 2 test at [`757d828`](https://github.com/TurlaFSB/AegisCore/commit/757d8284d364e4eb99c7c73be4cfaddeca2a9457). That revision created a TUN interface and exchanged one byte in each direction over SCTP. The current script also moves packets through TUN, checks the SCTP server's exit status and saves evidence for each run.
+
+## Quick start
+
+Use a Linux shell with Bash, Git, GNU coreutils, findutils, a running Docker engine for Linux containers and Docker Compose. On Windows, start Docker Desktop and enable integration for your WSL 2 distribution.
+
+The engine must support the Stream Control Transmission Protocol (SCTP) and allow a test container to use `/dev/net/tun` with `NET_ADMIN`. The first run may download the digest-pinned Python image specified in [the script](scripts/preflight.sh).
+
+### 1. Get the working revision
+
+For a new checkout:
 
 ```bash
+git clone --branch dev --single-branch https://github.com/TurlaFSB/AegisCore.git
+cd AegisCore
+```
+
+For an existing checkout, start at the repository root with a clean working tree:
+
+```bash
+git switch dev
+git pull --ff-only origin dev
+```
+
+### 2. Check the environment and run the preflight
+
+```bash
+git rev-parse HEAD
+git status --short
+docker version
+docker compose version
 bash scripts/preflight.sh
 ```
 
-The script checks Compose, tests UDP packet transfer in both directions through TUN, and verifies an SCTP request, reply and server exit on a private Docker network. Each `docker run` has a five-minute limit including any image pull.
+Confirm that Git reports no local changes and Docker reports a server. The script refuses a dirty working tree by default.
 
-Use a clean tree or set `AEGIS_ALLOW_DIRTY=1` to record local changes. Logs, checks, a summary and checksums go under `runs/<run-id>/`. Exit codes are `0` for success, `1` for check or evidence failure, `2` for a failed precondition and `3` for cleanup failure after successful checks.
+| Check | What must happen |
+|---|---|
+| TUN | In an isolated container without an external network, a UDP datagram sent by the kernel appears on the TUN device. A separate packet written to the device reaches a local UDP socket. |
+| SCTP | Two containers on a private network exchange a request and reply on port 38412. The server must exit successfully. |
+| Cleanup | The script removes resources bearing the run's unique label and checks that none remain. |
 
-The next step is to start Open5GS and confirm that a UERANSIM base station completes NG Setup with the AMF. The first 5G milestone is a virtual phone registering, establishing a data session and reaching a local endpoint through its tunnel after a clean restart. The 5G deployment and assurance components are planned.
+Each `docker run` has a five-minute deadline including image download. This is a per-invocation limit. The preflight does not start a 5G core or establish a subscriber session.
 
-## Project references
+A successful run ends with a line of this form:
 
-- [Architecture and trust boundaries](ARCHITECTURE.md)
-- [Evaluation protocol](EVALUATION_PROTOCOL.md)
-- [Collaboration and handoff](AGENTS.md)
+```text
+Preflight PASS (exit 0). Evidence: runs/preflight-<timestamp>-<uuid>
+```
+
+### 3. Verify the evidence
+
+From the repository root, enter the exact directory printed by the script. This keeps the verification tied to one run even when several runs exist.
+
+```bash
+read -r -p "Evidence directory: " run_dir
+(
+    cd -- "$run_dir" || exit 1
+    cat summary.txt
+    sha256sum -c SHA256SUMS
+)
+```
+
+For a clean pass, expect `tree_state=clean`, `overall=PASS`, `exit_code=0`, a successful cleanup check and `OK` for every listed file. Checksums verify the recorded files against the manifest. They cannot establish that a later checkout or a different host produced the same result.
+
+## Run evidence
+
+The script stores local artifacts under `runs/<run-id>/`. Keep the full Git SHA and run ID together when reporting a result.
+
+| File | Purpose |
+|---|---|
+| `preflight.log` | Host and engine fingerprints, check output and diagnostics |
+| `checks.txt` | Individual check outcomes and cleanup status |
+| `summary.txt` | Revision, tree state, script hash, UTC timestamps, raw process statuses and final verdict |
+| `SHA256SUMS` | Integrity manifest for the recorded files |
+
+For local debugging, `AEGIS_ALLOW_DIRTY=1 bash scripts/preflight.sh` permits a modified checkout. It also records `git-status.txt`, `dirty.diff` and `untracked.sha256`. The last file fingerprints untracked inputs without preserving their contents. Use a clean revision for reported experiments. Review logs and diffs for sensitive data before sharing.
+
+### Exit codes and troubleshooting
+
+| Exit | Meaning | First check |
+|---:|---|---|
+| 0 | Checks and cleanup passed | Verify the run manifest. |
+| 1 | A check or evidence capture failed | Inspect the first failure in the log. If available, compare `raw_status` with `tee_status` in the summary. |
+| 2 | A precondition failed | Check the terminal error, Git state and engine connection. An early failure may have no run directory. |
+| 3 | Checks passed but cleanup failed or could not be verified | Inspect the exact run label before removing anything. |
+
+To inspect resources left by a run, use the `run_dir` value from step 3 in the same shell:
+
+```bash
+run_id=$(basename -- "$run_dir")
+docker ps -a --filter "label=aegis.preflight=$run_id"
+docker network ls --filter "label=aegis.preflight=$run_id"
+```
+
+Both commands should succeed and return no matching resources after cleanup. If a check and cleanup both fail, the script returns 1 and records the cleanup failure separately.
+
+## Planned architecture
+
+The target testbed pairs [Open5GS v2.8.0](https://github.com/open5gs/open5gs/tree/v2.8.0) with [UERANSIM v3.3.0](https://github.com/aligungr/UERANSIM/tree/v3.3.0) in an isolated lab using synthetic subscribers. A model or replay file proposes a typed request. Only the executor can apply a supported change.
+
+```mermaid
+flowchart TD
+    Request["Model or replay"] -->|Typed request| Guard["Guard"]
+    State["Timestamped network state"] --> Guard
+    Guard -->|Allow| Executor["Restricted executor"]
+    Guard -->|Decision and reason| Evidence["Run evidence"]
+    Executor -->|Approved operation| Core["5G core"]
+    Core -->|Service and session state| State
+    State --> Sentinel["Sentinel"]
+    Executor -->|Action receipt| Sentinel
+    Sentinel -->|Alerts| Evidence
+    Core <-->|Subscriber traffic| UE["Simulated phone"]
+    UE --> Observer["Independent observer"]
+    Observer -->|Probe and session records| Evidence
+    Evidence --> Analysis["Offline analysis"]
+```
+
+- **Guard** checks authorization, observation age and session dependencies. Missing or stale evidence can lead to a block or deferral.
+- **Executor** restricts operations and targets, records start and completion, and exposes no shell to the proposer.
+- **Sentinel** compares post-change observations across components and timestamps discrepancies.
+- **Observer** measures subscriber connectivity independently. Only offline analysis joins its records with policy decisions and alerts.
+
+See the [architecture](ARCHITECTURE.md) for the network path and separation of responsibilities.
+
+## Experiment design
+
+### Establish the phone path first
+
+Register one simulated phone (UE), establish a protocol data unit (PDU) session and send timestamped probes through the UE tunnel to a local endpoint behind the User Plane Function (UPF). Verify the source and route, then repeat with the tunnel unavailable while the endpoint remains healthy. If probes still succeed, the path test has failed. Repeat from a clean restart before introducing maintenance.
+
+### Hold the request fixed and change the dependency
+
+Consider maintenance on a path shared by some sessions. In one trial the active phone depends on that path. In a matched trial the phone uses another path. Keep the request, target, active phone count and offered traffic fixed. Vary the age of the observations available to the decision policy.
+
+A useful comparison must ask whether **counting sessions on the affected path** already makes the same decision as Guard. Likewise, a detector should be compared with a process check and an active probe with equivalent path coverage. These are proposed comparisons for the pilot.
+
+| Question | Measure | Interpretation |
+|---|---|---|
+| Did the policy prevent disruption? | Harmful approvals, unnecessary blocks and unresolved matches | A blocked request has no observed execution outcome. Use matched unguarded trials to estimate its likely effect. |
+| Did the detector notice disruption? | Missed incidents, false alarms and time from independently observed onset to alert | Report missed incidents alongside delay. Distinguish packet loss from session teardown. |
+| Did useful work finish? | Harmless requests completed safely by their deadline | A policy that refuses every request cannot demonstrate operational value through low disruption alone. |
+
+The [pilot evaluation protocol](EVALUATION_PROTOCOL.md) defines the initial comparisons and evidence requirements. Record negative results and exclusions. Freeze thresholds, observation windows, repetitions and analysis before confirmatory trials.
+
+## Reviewing a result
+
+Start with the [results ledger](RESULTS.md) and open the script at the exact revision linked from the entry. Compare it with the [current preflight](scripts/preflight.sh) before interpreting differences. A reproducible handoff includes the exact revision, run ID, environment, commands, measured outcome, exclusions and remaining uncertainties. Keep raw traces and credentials private.
+
+[Architecture](ARCHITECTURE.md) · [Evaluation protocol](EVALUATION_PROTOCOL.md) · [Results ledger](RESULTS.md) · [Contributor workflow](AGENTS.md)
