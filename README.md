@@ -19,11 +19,11 @@ AegisCore studies that question from the subscriber's point of view. The propose
 | Subscriber connectivity | Planned | A phone registers, establishes a data session and reaches a local endpoint through its tunnel after a clean restart. |
 | Management assurance | Planned | Compare prevention, detection and completed maintenance against simpler policies using matched requests. |
 
-The [results ledger](RESULTS.md) records the original WSL 2 test at [`757d828`](https://github.com/TurlaFSB/AegisCore/commit/757d8284d364e4eb99c7c73be4cfaddeca2a9457). That revision created a TUN interface and exchanged one byte in each direction over SCTP. The current script also moves packets through TUN, checks the SCTP server's exit status and saves evidence for each run. The ledger records six passing runs of the current script on one WSL 2 host at [`b07d5e1`](https://github.com/TurlaFSB/AegisCore/commit/b07d5e1e8b0df3acc720072986066906b26a1697).
+The [results ledger](RESULTS.md) records the original WSL 2 test at [`757d828`](https://github.com/TurlaFSB/AegisCore/commit/757d8284d364e4eb99c7c73be4cfaddeca2a9457). That revision created a TUN interface and exchanged one byte in each direction over SCTP. The current script also moves packets through TUN, checks the SCTP server's exit status and saves evidence for each completed run. On one WSL 2 host the operator reported six zero exits of the current script, with checksums verified, at [`b07d5e1`](https://github.com/TurlaFSB/AegisCore/commit/b07d5e1e8b0df3acc720072986066906b26a1697).
 
 ## Quick start
 
-Use a Linux shell with Bash, Git, GNU coreutils, findutils, a running Docker engine for Linux containers and Docker Compose. On Windows, start Docker Desktop and enable integration for your WSL 2 distribution.
+Use a Linux shell with Bash, Git, GNU coreutils, findutils, grep, awk, a running Docker engine for Linux containers and Docker Compose. On Windows, start Docker Desktop and enable integration for your WSL 2 distribution.
 
 The engine must support the Stream Control Transmission Protocol (SCTP) and allow a test container to use `/dev/net/tun` with `NET_ADMIN`. The first run may download the digest-pinned Python image specified in [the script](scripts/preflight.sh).
 
@@ -39,9 +39,10 @@ cd AegisCore
 For an existing checkout, start at the repository root with a clean working tree:
 
 ```bash
-git switch dev
-git pull --ff-only origin dev
+git switch dev && git pull --ff-only origin dev
 ```
+
+If the switch fails, stop and resolve it before pulling.
 
 ### 2. Check the environment and run the preflight
 
@@ -82,7 +83,7 @@ read -r -p "Evidence directory: " run_dir
 )
 ```
 
-For a clean pass, expect `tree_state=clean`, `overall=PASS`, `exit_code=0`, a successful cleanup check and `OK` for every listed file. Checksums verify the recorded files against the manifest. They cannot establish that a later checkout or a different host produced the same result.
+For a clean pass, expect `tree_state=clean`, `overall=PASS`, `exit_code=0`, a successful cleanup check and `OK` for every listed file. The commands above print the summary and check the manifest, but they exit 0 even when `summary.txt` says `FAIL`, so read those fields yourself. Checksums verify the recorded files against the manifest. They cannot establish that a later checkout or a different host produced the same result.
 
 ## Run evidence
 
@@ -148,7 +149,7 @@ See the [architecture](ARCHITECTURE.md) for the network path and separation of r
 
 ### Establish the phone path first
 
-Register one simulated phone (UE), establish a protocol data unit (PDU) session and send timestamped probes through the UE tunnel to a local endpoint behind the User Plane Function (UPF). Verify the source and route, then repeat with the tunnel unavailable while the endpoint remains healthy. If probes still succeed, the path test has failed. Repeat from a clean restart before introducing maintenance.
+Register one simulated phone (UE), establish a protocol data unit (PDU) session and send timestamped probes through the UE tunnel to a local endpoint behind the User Plane Function (UPF). Bind the probes to the UE tunnel device and record the source address and route. Match the UE address and a unique probe sequence to the inner packet in a GTP-U capture on the N3 side and to receipt at the endpoint. Then repeat with the tunnel unavailable while the endpoint remains healthy. If probes still succeed, the path test has failed; if the capture is missing, the result is inconclusive. Whether this capture is feasible on the target laptop is not yet verified. Repeat from a clean restart before introducing maintenance.
 
 ### Hold the request fixed and change the dependency
 
