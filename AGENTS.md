@@ -2,6 +2,8 @@
 
 Pranav coordinates the work. Agree on one writer, a small change and an acceptance check before starting. Review each pushed change before the next task begins.
 
+Pranav names the one active writer and records the agreed starting SHA. If the remote head changes while work is in progress, stop and return the intervening diff for review before resuming. Pranav closes the review before handing writing access to anyone else. Only Pranav authorizes and performs a fast-forward of `main`, after checking the reviewed `dev` head, the laptop evidence and that the validated code is unchanged. Contributors never update `main`.
+
 ## Publishing a change
 
 1. Fetch `origin/dev`. Read the current README, evaluation protocol and relevant code. Check local changes and record the starting commit.
