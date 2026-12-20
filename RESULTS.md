@@ -1,5 +1,85 @@
 # Results ledger
 
+## Container networking, current preflight · 2026-12-19
+
+**Pass on one WSL 2 host, six runs.** The operator ran [the preflight script at b07d5e1](https://github.com/TurlaFSB/AegisCore/blob/b07d5e1e8b0df3acc720072986066906b26a1697/scripts/preflight.sh) with `bash scripts/preflight.sh` from the root of a clean checkout of `dev`. All six runs exited 0 and left no labelled Docker resources. As of `68518ab`, `scripts/preflight.sh` is byte-identical to the validated revision, and the later commits change documentation only.
+
+The checkout was on a Windows drive mount. Git reported no local changes before the first run, so file-mode differences on that mount did not affect the dirty-tree check in this sample.
+
+| Run | Run ID | Result | Evidence reviewed |
+|---:|---|---|---|
+| 1 | `preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc` | PASS, exit 0, 6 s | Full terminal output, `summary.txt`, checksums OK |
+| 2 | `preflight-20261219T123914Z-7534c71c-cc15-47d9-8006-876b2ecebbe2` | exit 0 | Exit status, checksums OK |
+| 3 | `preflight-20261219T123920Z-9a36fda3-05bf-4540-9258-d346cf60b61e` | exit 0 | Exit status, checksums OK |
+| 4 | `preflight-20261219T123925Z-ed3df5cd-416e-4144-a561-5ca6b7e1b293` | exit 0 | Exit status, checksums OK |
+| 5 | `preflight-20261219T123931Z-a6c9a3e4-3d1c-4a7f-8984-65477f7de8ad` | exit 0 | Exit status, checksums OK |
+| 6 | `preflight-20261219T123939Z-38a34835-db5b-42de-b1d4-8261c7b4214a` | exit 0 | Exit status, checksums OK |
+
+The run ID begins with the UTC start time. For runs 2 to 6 the operator suppressed output in a loop, so only the exit status, the checksum verification and the resource check below were reviewed. Their `summary.txt` files were not inspected.
+
+After the six runs, `docker ps -a` and `docker network ls` filtered by the label `aegis.preflight` each returned no resources.
+
+### Run 1 record
+
+The operator supplied the following `summary.txt` and host fingerprint lines from the terminal.
+
+```text
+run_id=preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc
+git_sha=b07d5e1e8b0df3acc720072986066906b26a1697
+git_branch=dev
+tree_state=clean
+allow_dirty=0
+script_sha256=77a7a48891e54fd8446c77fe2dca27dd7c1fa742b8fa1437a5018f0d656abcdd
+started_at_utc=2026-12-19T12:37:28Z
+ended_at_utc=2026-12-19T12:37:34Z
+raw_status=0
+tee_status=0
+exit_code=0
+overall=PASS
+--- checks ---
+PASS Docker Compose available
+PASS TUN interface created and packet round trip
+PASS SCTP request and response between containers, server exited 0
+INFO image=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 image_id=sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+PASS cleanup
+```
+
+```text
+os=Ubuntu 24.04.4 LTS
+arch=x86_64
+kernel=6.6.114.1-microsoft-standard-WSL2
+wsl=yes
+cpus=16
+mem_total_kb=7770184
+docker_version=client=29.10.2 server=29.10.2
+docker_compose=5.8.1
+docker_info=engine=29.10.2 kernel=6.6.114.1-microsoft-standard-WSL2 os="Docker Desktop" cgroup=2 storage=overlayfs ncpu=16 mem=7956668416
+sctp_in_proc_net_protocols=0
+ip_forward=1
+dev_net_tun=present
+```
+
+### Negative control
+
+With one untracked file in the repository root, the script printed `ERROR: the working tree has uncommitted changes:`, listed `?? DIRTY_TEST.txt` and exited 2. The operator removed the file afterwards. The operator did not list the `runs/` directory after this attempt, so the absence of a new run folder is not recorded.
+
+### Observations
+
+- The pinned `name@sha256` image reference resolved. The recorded image ID equals the pinned digest, which is the multi-architecture index digest under this engine's image store. Pin the per-platform digest when the lab images are built.
+- `sctp_in_proc_net_protocols=0` was read before the SCTP test, and the SCTP test then passed. The field does not indicate whether SCTP works.
+- Run 1 took 6 seconds with the image already cached. A cold image download was not measured, so the five-minute limit on each `docker run` is not calibrated.
+- Docker Desktop and WSL each report 7.41 GiB of memory. Physical RAM was not recorded.
+
+### What this establishes and what it does not
+
+This evidence covers host prerequisites on one machine. In an isolated container a datagram sent by the kernel appeared on a TUN device, and a packet written to the device reached a local UDP socket. Two containers on a private network exchanged an SCTP request and reply on port 38412, and the server exited with status 0. Each run cleaned up its labelled resources and recorded checksummed evidence for the revision.
+
+It does not establish any 5G behaviour: no Open5GS or UERANSIM component, NGAP setup, registration, PDU session, UPF forwarding, GTP-U transfer or NAT path was run. It does not establish results on another host, after a Docker restart or from a cold image download, and it measures no timing resolution.
+
+The failure paths (exit 1 for a failed check, exit 3 for a cleanup failure) have only been exercised against a stub `docker` by two reviewers. Those tests are not in the repository and are not real Docker results.
+
+The run folders are local and gitignored. The terminal output above was supplied by the operator, and the script's own `summary.txt` records the revision, tree state and script hash for each run.
+
 ## Container networking · 2026-12-17
 
 **Pass on one WSL 2 host.** The operator ran [the preflight script at 757d828](https://github.com/TurlaFSB/AegisCore/blob/757d8284d364e4eb99c7c73be4cfaddeca2a9457/scripts/preflight.sh) from Ubuntu 24.04.4 LTS on x86-64. The script created a temporary TUN interface in one container. In a separate test two containers exchanged a one-byte request and one-byte response over SCTP on port 38412.
