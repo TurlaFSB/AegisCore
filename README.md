@@ -19,7 +19,7 @@ AegisCore studies that question from the subscriber's point of view. The propose
 | Subscriber connectivity | Planned | A phone registers, establishes a data session and reaches a local endpoint through its tunnel after a clean restart. |
 | Management assurance | Planned | Compare prevention, detection and completed maintenance against simpler policies using matched requests. |
 
-The [results ledger](RESULTS.md) records the original WSL 2 test at [`757d828`](https://github.com/TurlaFSB/AegisCore/commit/757d8284d364e4eb99c7c73be4cfaddeca2a9457). That revision created a TUN interface and exchanged one byte in each direction over SCTP. The current script also moves packets through TUN, checks the SCTP server's exit status and saves evidence for each run.
+The [results ledger](RESULTS.md) records the original WSL 2 test at [`757d828`](https://github.com/TurlaFSB/AegisCore/commit/757d8284d364e4eb99c7c73be4cfaddeca2a9457). That revision created a TUN interface and exchanged one byte in each direction over SCTP. The current script also moves packets through TUN, checks the SCTP server's exit status and saves evidence for each run. The ledger records six passing runs of the current script on one WSL 2 host at [`b07d5e1`](https://github.com/TurlaFSB/AegisCore/commit/b07d5e1e8b0df3acc720072986066906b26a1697).
 
 ## Quick start
 
