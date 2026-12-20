@@ -2,26 +2,26 @@
 
 ## Container networking, current preflight · 2026-12-19
 
-**Pass on one WSL 2 host, six runs.** The operator ran [the preflight script at b07d5e1](https://github.com/TurlaFSB/AegisCore/blob/b07d5e1e8b0df3acc720072986066906b26a1697/scripts/preflight.sh) with `bash scripts/preflight.sh` from the root of a clean checkout of `dev`. All six runs exited 0 and left no labelled Docker resources. As of `68518ab`, `scripts/preflight.sh` is byte-identical to the validated revision, and the later commits change documentation only.
+**Pass on one WSL 2 host, six runs.** The operator ran [the preflight script at b07d5e1](https://github.com/TurlaFSB/AegisCore/blob/b07d5e1e8b0df3acc720072986066906b26a1697/scripts/preflight.sh) with `bash scripts/preflight.sh` from the root of a clean checkout of `dev`. The operator reported that all six runs exited 0 and that label-filtered container and network listings were empty afterwards. As of `cc4f01a`, `scripts/preflight.sh` is byte-identical to the validated revision (SHA-256 `77a7a48891e54fd8446c77fe2dca27dd7c1fa742b8fa1437a5018f0d656abcdd`), and the later commits change documentation only.
 
 The checkout was on a Windows drive mount. Git reported no local changes before the first run, so file-mode differences on that mount did not affect the dirty-tree check in this sample.
 
 | Run | Run ID | Result | Evidence reviewed |
 |---:|---|---|---|
-| 1 | `preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc` | PASS, exit 0, 6 s | Full terminal output, `summary.txt`, checksums OK |
+| 1 | `preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc` | PASS, exit 0, 6 s | Operator's terminal output including `summary.txt`; checksums reported OK |
 | 2 | `preflight-20261219T123914Z-7534c71c-cc15-47d9-8006-876b2ecebbe2` | exit 0 | Exit status, checksums OK |
 | 3 | `preflight-20261219T123920Z-9a36fda3-05bf-4540-9258-d346cf60b61e` | exit 0 | Exit status, checksums OK |
 | 4 | `preflight-20261219T123925Z-ed3df5cd-416e-4144-a561-5ca6b7e1b293` | exit 0 | Exit status, checksums OK |
 | 5 | `preflight-20261219T123931Z-a6c9a3e4-3d1c-4a7f-8984-65477f7de8ad` | exit 0 | Exit status, checksums OK |
 | 6 | `preflight-20261219T123939Z-38a34835-db5b-42de-b1d4-8261c7b4214a` | exit 0 | Exit status, checksums OK |
 
-The run ID begins with the UTC start time. For runs 2 to 6 the operator suppressed output in a loop, so only the exit status, the checksum verification and the resource check below were reviewed. Their `summary.txt` files were not inspected.
+The run ID begins with a UTC timestamp that the script samples separately from `started_at_utc`, so the two can differ by a second. For runs 2 to 6 the operator suppressed output in a loop, so only the exit status, the checksum verification and the resource check below were reviewed. Their `summary.txt` files were not inspected.
 
 After the six runs, `docker ps -a` and `docker network ls` filtered by the label `aegis.preflight` each returned no resources.
 
 ### Run 1 record
 
-The operator supplied the following `summary.txt` and host fingerprint lines from the terminal.
+The following lines are selected from the operator's terminal output, which printed `summary.txt` after the run. The host fingerprint omits the `docker_context=default` line and the section headers. The per-run output was not archived with this entry, so the original run folders are unavailable to reviewers.
 
 ```text
 run_id=preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc
@@ -65,9 +65,9 @@ With one untracked file in the repository root, the script printed `ERROR: the w
 
 ### Observations
 
-- The pinned `name@sha256` image reference resolved. The recorded image ID equals the pinned digest, which is the multi-architecture index digest under this engine's image store. Pin the per-platform digest when the lab images are built.
+- The pinned `name@sha256` image reference resolved, and the recorded image ID equals the pinned digest. The digest type (multi-architecture index or per-platform manifest), the platform and the image store behaviour were not recorded; a containerd image store is one possible explanation and is unverified. Pin and record the per-platform digest when the lab images are built.
 - `sctp_in_proc_net_protocols=0` was read before the SCTP test, and the SCTP test then passed. The field does not indicate whether SCTP works.
-- Run 1 took 6 seconds with the image already cached. A cold image download was not measured, so the five-minute limit on each `docker run` is not calibrated.
+- Run 1 took 6 seconds. The image was probably cached, but no image listing was taken before the run, so the cache state is unrecorded. A cold image download was not measured, so the five-minute limit on each `docker run` is not calibrated.
 - Docker Desktop and WSL each report 7.41 GiB of memory. Physical RAM was not recorded.
 
 ### What this establishes and what it does not
@@ -76,7 +76,7 @@ This evidence covers host prerequisites on one machine. In an isolated container
 
 It does not establish any 5G behaviour: no Open5GS or UERANSIM component, NGAP setup, registration, PDU session, UPF forwarding, GTP-U transfer or NAT path was run. It does not establish results on another host, after a Docker restart or from a cold image download, and it measures no timing resolution.
 
-The failure paths (exit 1 for a failed check, exit 3 for a cleanup failure) have only been exercised against a stub `docker` by two reviewers. Those tests are not in the repository and are not real Docker results.
+The laptop evidence covers exit 0 and the dirty-tree refusal (exit 2) only. The failure paths (exit 1 for a failed check, exit 3 for a cleanup failure) were exercised by reviewers against a stub `docker`, but those fixtures and their outputs are not in the repository, so the claim cannot be reproduced from here and no real-Docker exit 1 or 3 has been observed. Further limits: one operator, one host, unknown checkout filesystem details, unknown physical RAM and unknown Docker Desktop application version.
 
 The run folders are local and gitignored. The terminal output above was supplied by the operator, and the script's own `summary.txt` records the revision, tree state and script hash for each run.
 
