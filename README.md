@@ -42,7 +42,7 @@ For an existing checkout, start at the repository root with a clean working tree
 git switch dev && git pull --ff-only origin dev
 ```
 
-If the switch fails, stop and resolve it before pulling.
+If the switch fails, stop and resolve it before pulling. A fast-forward-only pull leaves a checkout that is ahead of the remote unchanged, so for a validation run also confirm that `git rev-parse HEAD` equals the full commit you intend to test.
 
 ### 2. Check the environment and run the preflight
 
@@ -83,7 +83,7 @@ read -r -p "Evidence directory: " run_dir
 )
 ```
 
-For a clean pass, expect `tree_state=clean`, `overall=PASS`, `exit_code=0`, a successful cleanup check and `OK` for every listed file. The commands above print the summary and check the manifest, but they exit 0 even when `summary.txt` says `FAIL`, so read those fields yourself. Checksums verify the recorded files against the manifest. They cannot establish that a later checkout or a different host produced the same result.
+For a clean pass, expect `tree_state=clean`, `overall=PASS`, `exit_code=0`, a successful cleanup check and `OK` for every listed file. The commands above print the summary and check the manifest, but they can exit 0 for a failed run whose manifest verifies, so read those fields yourself. Checksums verify the recorded files against the manifest. They cannot establish that a later checkout or a different host produced the same result.
 
 ## Run evidence
 
@@ -106,6 +106,8 @@ For local debugging, `AEGIS_ALLOW_DIRTY=1 bash scripts/preflight.sh` permits a m
 | 1 | A check or evidence capture failed | Inspect the first failure in the log. If available, compare `raw_status` with `tee_status` in the summary. |
 | 2 | A precondition failed | Check the terminal error, Git state and engine connection. An early failure may have no run directory. |
 | 3 | Checks passed but cleanup failed or could not be verified | Inspect the exact run label before removing anything. |
+
+`checks.txt` records milestones and cleanup, and a failed run may have no `summary.txt`. Evidence-write errors can appear only on the terminal, so read the terminal for those and the log for check failures.
 
 To inspect resources left by a run, use the `run_dir` value from step 3 in the same shell:
 
