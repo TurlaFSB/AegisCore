@@ -4,24 +4,24 @@
 
 **Pass on one WSL 2 host, six runs.** The operator ran [the preflight script at b07d5e1](https://github.com/TurlaFSB/AegisCore/blob/b07d5e1e8b0df3acc720072986066906b26a1697/scripts/preflight.sh) with `bash scripts/preflight.sh` from the root of a clean checkout of `dev`. The operator reported that all six runs exited 0 and that label-filtered container and network listings were empty afterwards. As of `cc4f01a`, `scripts/preflight.sh` is byte-identical to the validated revision (SHA-256 `77a7a48891e54fd8446c77fe2dca27dd7c1fa742b8fa1437a5018f0d656abcdd`), and the later commits change documentation only.
 
-The checkout was on a Windows drive mount. Git reported no local changes before the first run, so file-mode differences on that mount did not affect the dirty-tree check in this sample.
+The operator's prompt shows the checkout under `/mnt/d`, a Windows drive mount. Git reported no local changes before the first run. File-mode handling on that mount was not isolated.
 
 | Run | Run ID | Result | Evidence reviewed |
 |---:|---|---|---|
 | 1 | `preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc` | PASS, exit 0, 6 s | Operator's terminal output including `summary.txt`; checksums reported OK |
-| 2 | `preflight-20261219T123914Z-7534c71c-cc15-47d9-8006-876b2ecebbe2` | exit 0 | Exit status, checksums OK |
-| 3 | `preflight-20261219T123920Z-9a36fda3-05bf-4540-9258-d346cf60b61e` | exit 0 | Exit status, checksums OK |
-| 4 | `preflight-20261219T123925Z-ed3df5cd-416e-4144-a561-5ca6b7e1b293` | exit 0 | Exit status, checksums OK |
-| 5 | `preflight-20261219T123931Z-a6c9a3e4-3d1c-4a7f-8984-65477f7de8ad` | exit 0 | Exit status, checksums OK |
-| 6 | `preflight-20261219T123939Z-38a34835-db5b-42de-b1d4-8261c7b4214a` | exit 0 | Exit status, checksums OK |
+| 2 | `preflight-20261219T123914Z-7534c71c-cc15-47d9-8006-876b2ecebbe2` | One of five loop exits, all 0; mapping not recorded | Checksum reported OK; summary not supplied |
+| 3 | `preflight-20261219T123920Z-9a36fda3-05bf-4540-9258-d346cf60b61e` | One of five loop exits, all 0; mapping not recorded | Checksum reported OK; summary not supplied |
+| 4 | `preflight-20261219T123925Z-ed3df5cd-416e-4144-a561-5ca6b7e1b293` | One of five loop exits, all 0; mapping not recorded | Checksum reported OK; summary not supplied |
+| 5 | `preflight-20261219T123931Z-a6c9a3e4-3d1c-4a7f-8984-65477f7de8ad` | One of five loop exits, all 0; mapping not recorded | Checksum reported OK; summary not supplied |
+| 6 | `preflight-20261219T123939Z-38a34835-db5b-42de-b1d4-8261c7b4214a` | One of five loop exits, all 0; mapping not recorded | Checksum reported OK; summary not supplied |
 
-The run ID begins with a UTC timestamp that the script samples separately from `started_at_utc`, so the two can differ by a second. For runs 2 to 6 the operator suppressed output in a loop, so only the exit status, the checksum verification and the resource check below were reviewed. Their `summary.txt` files were not inspected.
+The run ID contains a UTC timestamp sampled separately from the start time. Runs 2 to 6 came from a loop that suppressed output. The loop printed five exit statuses, all 0, and a separate checksum loop then reported success for all six folders above. No invocation-to-folder mapping was recorded, so the five exits are reported as a group, and the summaries of runs 2 to 6 were not supplied.
 
-After the six runs, `docker ps -a` and `docker network ls` filtered by the label `aegis.preflight` each returned no resources.
+After run 1, listings of containers and networks filtered by the label `aegis.preflight` printed headers only. After the loop, `docker ps -a -q` and `docker network ls -q` with the same filter, each piped to `wc -l`, printed 0. The exit statuses of those listing commands were not captured separately, so the counts are what the operator saw, not independently verified listing results. The script's own cleanup check is a separate, internal record.
 
 ### Run 1 record
 
-The following lines are selected from the operator's terminal output, which printed `summary.txt` after the run. The host fingerprint omits the `docker_context=default` line and the section headers. The per-run output was not archived with this entry, so the original run folders are unavailable to reviewers.
+The following lines are selected from the operator's terminal output, which printed `summary.txt` after the run. The host fingerprint omits the `docker_context=default` line, the section headers and the note that the kernel fields describe the shell's kernel. The per-run output was not archived with this entry, so the original run folders are unavailable to reviewers.
 
 ```text
 run_id=preflight-20261219T123728Z-86b4af72-4a90-43b6-acfc-43373404c9dc
@@ -67,7 +67,7 @@ With one untracked file in the repository root, the script printed `ERROR: the w
 
 - The pinned `name@sha256` image reference resolved, and the recorded image ID equals the pinned digest. The digest type (multi-architecture index or per-platform manifest), the platform and the image store behaviour were not recorded; a containerd image store is one possible explanation and is unverified. Pin and record the per-platform digest when the lab images are built.
 - `sctp_in_proc_net_protocols=0` was read before the SCTP test, and the SCTP test then passed. The field does not indicate whether SCTP works.
-- Run 1 took 6 seconds. The image was probably cached, but no image listing was taken before the run, so the cache state is unrecorded. A cold image download was not measured, so the five-minute limit on each `docker run` is not calibrated.
+- Run 1 took 6 seconds. No image listing was taken before the run, so the cache state is unrecorded. A cold image download was not measured, so the five-minute limit on each `docker run` is not calibrated.
 - Docker Desktop and WSL each report 7.41 GiB of memory. Physical RAM was not recorded.
 
 ### What this establishes and what it does not
