@@ -1,0 +1,158 @@
+# UERANSIM source build for the AegisCore lab.
+#
+# Stages
+#   source   clone the pinned tag and verify the checkout (stops here for the
+#            pin self-test: docker build --target source)
+#   build    compile the verified checkout
+#   runtime  binaries, the binder wrapper and libdevbnd.so
+#
+# BASE_IMAGE_REF must be a digest reference. scripts/build-lab.sh supplies every
+# build argument from lab/versions.env; do not build this file by hand.
+
+ARG BASE_IMAGE_REF
+FROM ${BASE_IMAGE_REF} AS source
+
+ARG UERANSIM_REPO_URL
+ARG UERANSIM_TAG
+ARG UERANSIM_TAG_OBJECT
+ARG UERANSIM_COMMIT
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+# Clone the tag, then fail with status 42 unless the peeled commit (and the tag
+# object, when one is pinned) match what versions.env expects. The mismatch line
+# is machine-read by scripts/build-lab.sh.
+RUN set -eu; \
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$UERANSIM_TAG" "$UERANSIM_REPO_URL" /src/ueransim; \
+    cd /src/ueransim; \
+    tag_ref="refs/tags/$UERANSIM_TAG"; \
+    actual_commit=$(git rev-parse "$tag_ref^{commit}"); \
+    actual_tag_object=$(git rev-parse "$tag_ref"); \
+    actual_tag_type=$(git cat-file -t "$tag_ref"); \
+    actual_head=$(git rev-parse HEAD); \
+    dirty=$(git status --porcelain --untracked-files=all | wc -l); \
+    rc=0; \
+    if [ "$actual_commit" != "$UERANSIM_COMMIT" ]; then \
+        echo "PIN-MISMATCH component=ueransim field=commit expected=$UERANSIM_COMMIT actual=$actual_commit" >&2; rc=42; \
+    fi; \
+    if [ -n "$UERANSIM_TAG_OBJECT" ] && [ "$actual_tag_object" != "$UERANSIM_TAG_OBJECT" ]; then \
+        echo "PIN-MISMATCH component=ueransim field=tag_object expected=$UERANSIM_TAG_OBJECT actual=$actual_tag_object" >&2; rc=42; \
+    fi; \
+    if [ "$actual_head" != "$actual_commit" ]; then \
+        echo "PIN-MISMATCH component=ueransim field=checkout_head expected=$actual_commit actual=$actual_head" >&2; rc=42; \
+    fi; \
+    if [ "$dirty" != 0 ]; then \
+        echo "PIN-MISMATCH component=ueransim field=work_tree_changes expected=0 actual=$dirty" >&2; rc=42; \
+    fi; \
+    [ "$rc" -eq 0 ] || exit "$rc"; \
+    echo "PIN-OK component=ueransim tag=$UERANSIM_TAG tag_type=$actual_tag_type tag_object=$actual_tag_object commit=$actual_commit"
+
+FROM source AS build
+
+ARG UERANSIM_TAG
+ARG BUILD_JOBS=2
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential cmake libsctp-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# The same cmake invocation as the upstream makefile, with an explicit job limit.
+# The upstream makefile target runs the build serially.
+WORKDIR /src/ueransim
+RUN set -eu; \
+    cmake -DCMAKE_BUILD_TYPE=Release -G "CodeBlocks - Unix Makefiles" . -B cmake-build-release; \
+    cmake --build cmake-build-release --target all -j "$BUILD_JOBS"; \
+    mkdir -p /stage/opt/ueransim/bin /stage/opt/ueransim/lib /stage/opt/ueransim/libexec /stage/opt/aegis-lab; \
+    cp cmake-build-release/nr-gnb cmake-build-release/nr-ue cmake-build-release/nr-cli /stage/opt/ueransim/bin/; \
+    cp cmake-build-release/libdevbnd.so /stage/opt/ueransim/lib/; \
+    cp tools/nr-binder /stage/opt/ueransim/libexec/nr-binder.upstream
+
+# The upstream nr-binder loads ./libdevbnd.so relative to the current directory,
+# so from any other directory it prints a loader warning and leaves the socket
+# on 0.0.0.0 while exiting 0. The wrapper below uses an absolute library path
+# and fails if the library is missing. AEGIS_DEVBND_LIB overrides the library
+# path; scripts/build-lab.sh uses that to prove a missing library cannot pass.
+RUN printf '%s\n' \
+    '#!/bin/bash' \
+    '# Usage: nr-binder ADDRESS COMMAND [ARGUMENT...]' \
+    '# Runs COMMAND with libdevbnd.so preloaded so that wildcard IPv4 binds use ADDRESS.' \
+    'set -eu' \
+    'lib=${AEGIS_DEVBND_LIB:-/opt/ueransim/lib/libdevbnd.so}' \
+    'if [ "$#" -lt 2 ]; then echo "usage: nr-binder ADDRESS COMMAND [ARGUMENT...]" >&2; exit 64; fi' \
+    'if [ ! -r "$lib" ]; then echo "nr-binder: cannot read $lib" >&2; exit 66; fi' \
+    'addr=$1' \
+    'shift' \
+    'LD_PRELOAD=$lib UE_BIND_ADDR=$addr exec "$@"' \
+    > /stage/opt/ueransim/bin/nr-binder \
+ && chmod 0755 /stage/opt/ueransim/bin/nr-binder
+
+# A one-socket program for the binder packaging test. It binds a wildcard IPv4
+# UDP socket and prints the address the kernel assigned.
+RUN printf '%s\n' \
+    '#include <arpa/inet.h>' \
+    '#include <netinet/in.h>' \
+    '#include <stdio.h>' \
+    '#include <sys/socket.h>' \
+    '#include <unistd.h>' \
+    'int main(void) {' \
+    '    struct sockaddr_in a = {0}; socklen_t n = sizeof a; char s[INET_ADDRSTRLEN];' \
+    '    int fd = socket(AF_INET, SOCK_DGRAM, 0);' \
+    '    if (fd < 0) { perror("socket"); return 2; }' \
+    '    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);' \
+    '    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0) { perror("bind"); return 3; }' \
+    '    if (getsockname(fd, (struct sockaddr *)&a, &n) < 0) { perror("getsockname"); return 4; }' \
+    '    if (!inet_ntop(AF_INET, &a.sin_addr, s, sizeof s)) { perror("inet_ntop"); return 5; }' \
+    '    puts(s);' \
+    '    return close(fd) < 0 ? 6 : 0;' \
+    '}' \
+    > /tmp/aegis-bind-probe.c \
+ && gcc -O2 -Wall -Wextra -Werror -o /stage/opt/ueransim/libexec/aegis-bind-probe /tmp/aegis-bind-probe.c
+
+# Build facts for evidence. No timestamps, so equal inputs give equal files.
+ARG BASE_IMAGE_REF
+RUN set -eu; \
+    { \
+      echo "component=ueransim"; \
+      echo "tag=$UERANSIM_TAG"; \
+      echo "tag_object=$(git -C /src/ueransim rev-parse "refs/tags/$UERANSIM_TAG")"; \
+      echo "commit=$(git -C /src/ueransim rev-parse HEAD)"; \
+      echo "base_ref=$BASE_IMAGE_REF"; \
+      echo "build_jobs=$BUILD_JOBS"; \
+      echo "gcc=$(gcc --version | head -n 1)"; \
+      echo "gxx=$(g++ --version | head -n 1)"; \
+      echo "cmake=$(cmake --version | head -n 1)"; \
+      echo "make=$(make --version | head -n 1)"; \
+    } > /stage/opt/aegis-lab/build-info.txt
+
+FROM ${BASE_IMAGE_REF} AS runtime
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG UERANSIM_REPO_URL
+ARG UERANSIM_TAG
+ARG UERANSIM_COMMIT
+ARG BASE_IMAGE_REF
+
+# Stable labels only: inputs, never a run ID or timestamp.
+LABEL org.opencontainers.image.title="aegis-lab-ueransim" \
+      org.opencontainers.image.source="${UERANSIM_REPO_URL}" \
+      org.opencontainers.image.version="${UERANSIM_TAG}" \
+      org.opencontainers.image.revision="${UERANSIM_COMMIT}" \
+      aegis.lab.component="ueransim" \
+      aegis.lab.base="${BASE_IMAGE_REF}"
+
+# libsctp1 is the only non-base shared library the binaries need. nr-ue runs
+# ip(8) through popen() to configure its TUN interface.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libsctp1 iproute2 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /stage/opt/ueransim /opt/ueransim
+COPY --from=build /stage/opt/aegis-lab /opt/aegis-lab
+
+RUN dpkg-query -W > /opt/aegis-lab/packages.txt
+
+ENV PATH=/opt/ueransim/bin:$PATH

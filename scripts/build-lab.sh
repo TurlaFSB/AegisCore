@@ -1,0 +1,774 @@
+#!/usr/bin/env bash
+# Build and check the pinned Open5GS and UERANSIM lab images.
+#
+# Reads lab/versions.env, builds one image at a time from lab/build/, checks the
+# packaged executables, and writes evidence to runs/<attempt-id>/ (gitignored):
+# build.json, per-build logs, per-check output and memory samples. It does not
+# start any service, create a network or attach a subscriber.
+#
+# Run from anywhere inside the repository: bash scripts/build-lab.sh --help
+#
+# Exit status: 0 everything requested passed and cleanup succeeded
+#              1 a build or an acceptance check failed
+#              2 a precondition failed (usage, dirty tree, Docker unavailable,
+#                unresolved base image, preflight script changed)
+#              3 the work passed but cleanup failed or could not be verified
+#              4 the pinned source did not match versions.env during a real build
+#              5 the wrong-pin self-test did not fail for the expected cause
+#              6 the base image digest could not be resolved or verified
+set -Eeuo pipefail
+
+PREFLIGHT_SHA256=77a7a48891e54fd8446c77fe2dca27dd7c1fa742b8fa1437a5018f0d656abcdd
+SAMPLE_SECONDS=5
+
+usage() {
+    cat <<'USAGE'
+Usage: bash scripts/build-lab.sh [options]
+
+Builds, in this order: cold and warm on one new builder, then clean on a second
+new builder. Both builders are created by this run and removed before it exits.
+Images are loaded into the local Docker image store. No cache of yours is pruned.
+
+  --resolve-bases            Resolve and verify the linux/amd64 digest of the base
+                             image, print the lines for lab/versions.env, write
+                             runs/<attempt>/bases.env, and stop.
+  --self-test-pin-mismatch   Run only the wrong-pin negative test: for each
+                             component a correct-pin control must pass and a
+                             run with only the expected commit changed must
+                             fail with the commit-mismatch message.
+  --mode MODE                all (default): cold + warm, then clean
+                             cold:  cold only (cache disabled)
+                             warm:  cold, then warm on the same builder
+                             clean: clean only (new builder, cache disabled)
+  --component NAME           all (default), open5gs or ueransim
+  --jobs N                   Parallel compile jobs, 1-16 (default 2)
+  --series ID                Shared label for related attempts (default: the
+                             attempt ID). Letters, digits, '.', '_' and '-'.
+  --bases-file PATH          Operator file with BASE_IMAGE_NAME and
+                             BASE_IMAGE_REF, used while versions.env still says
+                             UNRESOLVED. Its hash is recorded in build.json.
+  --expect-sha SHA           Refuse to run unless HEAD is exactly this commit.
+  -h, --help                 Show this text.
+
+Environment: AEGIS_ALLOW_DIRTY=1 records a run from a dirty working tree.
+USAGE
+}
+
+die() {
+    local code=$1
+    shift
+    echo "ERROR: $*" >&2
+    exit "$code"
+}
+
+# ---------------------------------------------------------------- arguments
+mode=all
+component=all
+jobs=2
+series=
+bases_file=
+expect_sha=
+do_resolve=0
+do_selftest=0
+
+while (($#)); do
+    case $1 in
+        --resolve-bases) do_resolve=1 ;;
+        --self-test-pin-mismatch) do_selftest=1 ;;
+        --mode) (($# >= 2)) || die 2 "--mode needs a value"; mode=$2; shift ;;
+        --component) (($# >= 2)) || die 2 "--component needs a value"; component=$2; shift ;;
+        --jobs) (($# >= 2)) || die 2 "--jobs needs a value"; jobs=$2; shift ;;
+        --series) (($# >= 2)) || die 2 "--series needs a value"; series=$2; shift ;;
+        --bases-file) (($# >= 2)) || die 2 "--bases-file needs a value"; bases_file=$2; shift ;;
+        --expect-sha) (($# >= 2)) || die 2 "--expect-sha needs a value"; expect_sha=$2; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; die 2 "unknown option: $1" ;;
+    esac
+    shift
+done
+
+[[ $mode =~ ^(all|cold|warm|clean)$ ]] || die 2 "--mode must be all, cold, warm or clean"
+[[ $component =~ ^(all|open5gs|ueransim)$ ]] || die 2 "--component must be all, open5gs or ueransim"
+[[ $jobs =~ ^[0-9]+$ ]] || die 2 "--jobs must be an integer from 1 to 16"
+((jobs >= 1 && jobs <= 16)) || die 2 "--jobs must be an integer from 1 to 16"
+[[ -z $series || $series =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die 2 "--series may use letters, digits, '.', '_' and '-' (64 characters at most)"
+[[ -z $expect_sha || $expect_sha =~ ^[0-9a-f]{40}$ ]] || die 2 "--expect-sha must be a full 40-character lowercase commit ID"
+((do_resolve + do_selftest <= 1)) || die 2 "--resolve-bases and --self-test-pin-mismatch cannot be combined"
+[[ ${AEGIS_ALLOW_DIRTY:-0} =~ ^[01]$ ]] || die 2 "AEGIS_ALLOW_DIRTY must be 0 or 1"
+
+# -------------------------------------------------------------- repository
+unset CDPATH
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || die 2 "cannot resolve the script directory"
+repo_root=$(git -C "$script_dir" rev-parse --show-toplevel) || die 2 "the script is not inside a git work tree"
+[[ ${BASH_SOURCE[0]} -ef "$repo_root/scripts/build-lab.sh" ]] || die 2 "unexpected script path under $repo_root"
+cd "$repo_root" || die 2 "cannot open the repository root"
+
+for tool in docker jq git sha256sum awk grep cmp timeout; do
+    command -v "$tool" >/dev/null || die 2 "$tool is not installed"
+done
+
+git_sha=$(git rev-parse HEAD) || die 2 "git rev-parse HEAD failed"
+git_branch=$(git rev-parse --abbrev-ref HEAD) || die 2 "git rev-parse --abbrev-ref HEAD failed"
+git_status=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none) || die 2 "git status failed"
+[[ -z $expect_sha || $git_sha == "$expect_sha" ]] || die 2 "HEAD is $git_sha, not the expected $expect_sha"
+tree_state=clean
+if [[ -n $git_status ]]; then
+    tree_state=dirty
+    if [[ ${AEGIS_ALLOW_DIRTY:-0} != 1 ]]; then
+        echo "ERROR: the working tree has uncommitted changes:" >&2
+        printf '%s\n' "$git_status" >&2
+        die 2 "commit or stash them, or rerun with AEGIS_ALLOW_DIRTY=1 to record a dirty run"
+    fi
+fi
+
+hash_of() { sha256sum -- "$1" | awk '{print $1}'; }
+
+for f in lab/versions.env lab/build/Dockerfile.open5gs lab/build/Dockerfile.ueransim scripts/preflight.sh scripts/build-lab.sh; do
+    [[ -f $f ]] || die 2 "missing $f"
+done
+preflight_sha=$(hash_of scripts/preflight.sh)
+[[ $preflight_sha == "$PREFLIGHT_SHA256" ]] || die 2 "scripts/preflight.sh has SHA-256 $preflight_sha, expected $PREFLIGHT_SHA256"
+
+# ----------------------------------------------------------- pinned inputs
+declare -A V=()
+declare -A ALLOWED=([OPEN5GS_REPO_URL]=1 [OPEN5GS_TAG]=1 [OPEN5GS_TAG_OBJECT]=1 [OPEN5GS_COMMIT]=1
+    [UERANSIM_REPO_URL]=1 [UERANSIM_TAG]=1 [UERANSIM_TAG_OBJECT]=1 [UERANSIM_COMMIT]=1
+    [TARGET_PLATFORM]=1 [BASE_IMAGE_NAME]=1 [BASE_IMAGE_REF]=1)
+
+env_line_re='^([A-Z0-9_]+)=([A-Za-z0-9._:/@+-]*)$'
+
+# Parse KEY=VALUE data. The file is never sourced. Arguments: path, 0|1 (1 = only
+# the base-image keys are allowed).
+load_env() {
+    local path=$1 base_only=$2 line key value n=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        [[ -z $line || $line == \#* ]] && continue
+        if [[ ! $line =~ $env_line_re ]]; then
+            die 2 "$path line $n is not a plain KEY=VALUE line"
+        fi
+        key=${BASH_REMATCH[1]}
+        value=${BASH_REMATCH[2]}
+        [[ -n ${ALLOWED[$key]:-} ]] || die 2 "$path line $n: unknown key $key"
+        if ((base_only)) && [[ $key != BASE_IMAGE_NAME && $key != BASE_IMAGE_REF ]]; then
+            die 2 "$path line $n: only BASE_IMAGE_NAME and BASE_IMAGE_REF are allowed in a bases file"
+        fi
+        V[$key]=$value
+    done <"$path"
+}
+
+load_env lab/versions.env 0
+versions_sha=$(hash_of lab/versions.env)
+bases_origin=lab/versions.env
+bases_file_sha=
+if [[ -n $bases_file ]]; then
+    [[ -f $bases_file && ! -L $bases_file ]] || die 2 "--bases-file must be a regular file"
+    load_env "$bases_file" 1
+    bases_file_sha=$(hash_of "$bases_file")
+    bases_origin="operator file sha256:$bases_file_sha"
+fi
+
+for key in OPEN5GS_REPO_URL OPEN5GS_TAG OPEN5GS_COMMIT UERANSIM_REPO_URL UERANSIM_TAG UERANSIM_COMMIT TARGET_PLATFORM BASE_IMAGE_NAME BASE_IMAGE_REF; do
+    [[ -n ${V[$key]:-} ]] || die 2 "lab/versions.env does not set $key"
+done
+[[ ${V[OPEN5GS_COMMIT]} =~ ^[0-9a-f]{40}$ && ${V[UERANSIM_COMMIT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "the expected commits must be 40 lowercase hex characters"
+[[ -z ${V[OPEN5GS_TAG_OBJECT]:-} || ${V[OPEN5GS_TAG_OBJECT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "OPEN5GS_TAG_OBJECT must be empty or 40 hex characters"
+[[ -z ${V[UERANSIM_TAG_OBJECT]:-} || ${V[UERANSIM_TAG_OBJECT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "UERANSIM_TAG_OBJECT must be empty or 40 hex characters"
+[[ ${V[TARGET_PLATFORM]} == linux/amd64 ]] || die 2 "only linux/amd64 is supported, not ${V[TARGET_PLATFORM]}"
+[[ ${V[BASE_IMAGE_NAME]} =~ ^[a-z0-9._/-]+:[A-Za-z0-9._-]+$ ]] || die 2 "BASE_IMAGE_NAME must look like name:tag"
+
+# ---------------------------------------------------------------- evidence
+started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || die 2 "cannot read the start time"
+stamp=$(date -u +%Y%m%dT%H%M%SZ) || die 2 "cannot timestamp the attempt"
+nonce=$(cat /proc/sys/kernel/random/uuid) || die 2 "cannot allocate a unique attempt ID"
+[[ $nonce =~ ^[0-9a-f-]{36}$ ]] || die 2 "invalid attempt nonce"
+attempt_id="build-$stamp-$nonce"
+short_id=${nonce%%-*}
+series=${series:-$attempt_id}
+run_dir="runs/$attempt_id"
+[[ ! -L runs ]] || die 2 "runs must not redirect evidence through a symlink"
+git check-ignore -q -- "$run_dir/" || die 2 "run directory must be gitignored"
+mkdir -p runs || die 2 "cannot create runs"
+mkdir -m 700 "$run_dir" || die 2 "cannot create $run_dir"
+mkdir -m 700 "$run_dir/logs" "$run_dir/checks" "$run_dir/memory" || die 2 "cannot create evidence directories"
+rows_file="$run_dir/rows.ndjson"
+checks_file="$run_dir/checks.ndjson"
+: >"$rows_file"
+: >"$checks_file"
+
+stage=precondition
+failure_stage=
+owned_builders=()
+NEW_BUILDER=
+cleanup_note=ok
+sampler_pid=
+host_info='{}'
+docker_server='unavailable'
+
+# ------------------------------------------------------------- build.json
+write_build_json() {
+    local status=$1
+    set +e
+    jq -n \
+        --arg attempt "$attempt_id" --arg series "$series" --arg started "$started_at" \
+        --arg finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg sha "$git_sha" --arg branch "$git_branch" --arg tree "$tree_state" \
+        --arg mode "$mode" --arg component "$component" --argjson jobs "$jobs" \
+        --arg self_test "$do_selftest" --arg resolve "$do_resolve" \
+        --arg platform "${V[TARGET_PLATFORM]}" \
+        --arg o_url "${V[OPEN5GS_REPO_URL]}" --arg o_tag "${V[OPEN5GS_TAG]}" --arg o_obj "${V[OPEN5GS_TAG_OBJECT]:-}" --arg o_commit "${V[OPEN5GS_COMMIT]}" \
+        --arg u_url "${V[UERANSIM_REPO_URL]}" --arg u_tag "${V[UERANSIM_TAG]}" --arg u_obj "${V[UERANSIM_TAG_OBJECT]:-}" --arg u_commit "${V[UERANSIM_COMMIT]}" \
+        --arg base_name "${V[BASE_IMAGE_NAME]}" --arg base_ref "${V[BASE_IMAGE_REF]}" --arg base_origin "$bases_origin" \
+        --arg h_versions "$versions_sha" --arg h_bases "$bases_file_sha" \
+        --arg h_do "$(hash_of lab/build/Dockerfile.open5gs)" --arg h_du "$(hash_of lab/build/Dockerfile.ueransim)" \
+        --arg h_script "$(hash_of scripts/build-lab.sh)" --arg h_pre "$preflight_sha" \
+        --argjson host "$host_info" --arg docker_server "$docker_server" \
+        --arg failure_stage "$failure_stage" --arg cleanup "$cleanup_note" --argjson status "$status" \
+        --slurpfile rows "$rows_file" --slurpfile checks "$checks_file" \
+        '{
+          attempt_id: $attempt, series_id: $series, started_at: $started, finished_at: $finished,
+          exit_status: $status, failure_stage: (if $failure_stage == "" then null else $failure_stage end),
+          cleanup: $cleanup,
+          repository: { sha: $sha, branch: $branch, tree: $tree },
+          request: { mode: $mode, component: $component, jobs: $jobs,
+                     resolve_bases: ($resolve == "1"), self_test_pin_mismatch: ($self_test == "1") },
+          platform: $platform,
+          sources: {
+            open5gs: { url: $o_url, tag: $o_tag, tag_object: (if $o_obj == "" then null else $o_obj end), commit: $o_commit },
+            ueransim: { url: $u_url, tag: $u_tag, tag_object: (if $u_obj == "" then null else $u_obj end), commit: $u_commit }
+          },
+          base_image: { name: $base_name, ref: $base_ref, origin: $base_origin },
+          input_sha256: { versions_env: $h_versions, bases_file: (if $h_bases == "" then null else $h_bases end),
+                          dockerfile_open5gs: $h_do, dockerfile_ueransim: $h_du,
+                          build_script: $h_script, preflight_script: $h_pre },
+          host: $host, docker_server: $docker_server,
+          builds: $rows, checks: $checks
+        }' >"$run_dir/build.json.tmp" 2>"$run_dir/build-json.err" && mv "$run_dir/build.json.tmp" "$run_dir/build.json"
+    local rc=$?
+    set -e
+    return $rc
+}
+
+# --------------------------------------------------------------- cleanup
+stop_sampler() {
+    if [[ -n $sampler_pid ]]; then
+        kill "$sampler_pid" 2>/dev/null || true
+        wait "$sampler_pid" 2>/dev/null || true
+        sampler_pid=
+    fi
+}
+
+remove_builder() {
+    local b=$1 left
+    docker buildx rm --force "$b" >>"$run_dir/logs/cleanup.log" 2>&1 || true
+    if docker buildx inspect "$b" >/dev/null 2>&1; then
+        echo "builder $b still exists" >>"$run_dir/logs/cleanup.log"
+        return 1
+    fi
+    left=$(docker volume ls -q --filter "name=buildx_buildkit_${b}" 2>>"$run_dir/logs/cleanup.log") || return 1
+    if [[ -n $left ]]; then
+        docker volume rm "$left" >>"$run_dir/logs/cleanup.log" 2>&1 || true
+        left=$(docker volume ls -q --filter "name=buildx_buildkit_${b}" 2>>"$run_dir/logs/cleanup.log") || return 1
+        [[ -z $left ]] || { echo "volume $left still exists" >>"$run_dir/logs/cleanup.log"; return 1; }
+    fi
+    return 0
+}
+
+on_exit() {
+    local status=$?
+    trap - EXIT
+    set +e
+    stop_sampler
+    local b
+    for b in "${owned_builders[@]}"; do
+        if ! remove_builder "$b"; then
+            cleanup_note="builder $b was not fully removed; see logs/cleanup.log"
+            echo "WARNING: $cleanup_note" >&2
+            ((status == 0)) && status=3
+        fi
+    done
+    if ((status != 0)) && [[ -z $failure_stage ]]; then
+        failure_stage=$stage
+    fi
+    write_build_json "$status" || echo "WARNING: build.json could not be written; see $run_dir/build-json.err" >&2
+    echo "Evidence: $run_dir (exit status $status)"
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+# -------------------------------------------------------------- docker
+stage=docker
+docker info >/dev/null 2>&1 || die 2 "the Docker daemon is not reachable"
+docker buildx version >/dev/null 2>&1 || die 2 "docker buildx is not available"
+server_os=$(docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || die 2 "cannot read the Docker server platform"
+[[ $server_os == linux/x86_64 || $server_os == linux/amd64 ]] || die 2 "the Docker server is $server_os, not linux/amd64"
+docker_server=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unavailable)
+host_info=$(jq -n \
+    --arg docker_client "$(docker version --format '{{.Client.Version}}' 2>/dev/null || echo unavailable)" \
+    --arg buildx "$(docker buildx version 2>/dev/null | head -n 1 || echo unavailable)" \
+    --arg os "$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || echo unavailable)" \
+    --arg store "$(docker info --format '{{.Driver}}' 2>/dev/null || echo unavailable)" \
+    --arg mem "$(docker info --format '{{.MemTotal}}' 2>/dev/null || echo unavailable)" \
+    --arg kernel "$(uname -r)" \
+    --arg wsl_mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo unavailable)" \
+    --arg wsl_swap "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo unavailable)" \
+    '{docker_client: $docker_client, buildx: $buildx, daemon_os: $os, daemon_storage_driver: $store,
+      daemon_mem_total_bytes: $mem, kernel: $kernel, visible_mem_kb: $wsl_mem, visible_swap_kb: $wsl_swap}')
+
+# ------------------------------------------------------------- base image
+# Print the digest of the linux/amd64 manifest behind NAME:TAG.
+resolve_amd64_digest() {
+    local name=$1 raw
+    raw=$(timeout 120 docker buildx imagetools inspect --raw "$name") || return 1
+    jq -r '
+        [ .manifests[]?
+          | select(.platform.os == "linux" and .platform.architecture == "amd64"
+                   and ((.platform.variant // "") == "")
+                   and ((.annotations["vnd.docker.reference.type"] // "") == ""))
+          | .digest ] as $d
+        | if ($d | length) == 1 then $d[0] else error("expected exactly one linux/amd64 manifest, found \($d | length)") end
+    ' <<<"$raw"
+}
+
+if ((do_resolve)); then
+    stage=resolve_bases
+    repo_name=${V[BASE_IMAGE_NAME]%%:*}
+    digest=$(resolve_amd64_digest "${V[BASE_IMAGE_NAME]}") || { failure_stage=resolve_bases; die 6 "could not resolve ${V[BASE_IMAGE_NAME]} to one linux/amd64 digest"; }
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { failure_stage=resolve_bases; die 6 "unexpected digest format: $digest"; }
+    ref="$repo_name@$digest"
+    # Verify the digest names a linux/amd64 image: fetch it and inspect it.
+    docker pull --platform linux/amd64 "$ref" >"$run_dir/logs/resolve-pull.log" 2>&1 || { failure_stage=resolve_bases; die 6 "could not pull $ref; see $run_dir/logs/resolve-pull.log"; }
+    got=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null) || { failure_stage=resolve_bases; die 6 "cannot inspect $ref"; }
+    [[ $got == linux/amd64 ]] || { failure_stage=resolve_bases; die 6 "$ref is $got, not linux/amd64"; }
+    {
+        echo "# Resolved by scripts/build-lab.sh --resolve-bases in $attempt_id."
+        echo "# The digest is for the linux/amd64 manifest of ${V[BASE_IMAGE_NAME]} at resolution time."
+        echo "BASE_IMAGE_NAME=${V[BASE_IMAGE_NAME]}"
+        echo "BASE_IMAGE_REF=$ref"
+    } >"$run_dir/bases.env"
+    V[BASE_IMAGE_REF]=$ref
+    echo "Resolved ${V[BASE_IMAGE_NAME]} to the linux/amd64 manifest $digest (verified: $got)."
+    echo "Lines for lab/versions.env, also saved in $run_dir/bases.env:"
+    echo "BASE_IMAGE_NAME=${V[BASE_IMAGE_NAME]}"
+    echo "BASE_IMAGE_REF=$ref"
+    echo "Use them for a first build with: --bases-file $run_dir/bases.env"
+    stage="done"
+    exit 0
+fi
+
+stage=base_image
+if [[ ${V[BASE_IMAGE_REF]} == UNRESOLVED ]]; then
+    die 6 "BASE_IMAGE_REF is UNRESOLVED in lab/versions.env. Run: bash scripts/build-lab.sh --resolve-bases, then pass --bases-file."
+fi
+[[ ${V[BASE_IMAGE_REF]} =~ ^[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || die 6 "BASE_IMAGE_REF must be name@sha256:<64 hex>, not ${V[BASE_IMAGE_REF]}"
+base_ref=${V[BASE_IMAGE_REF]}
+
+# ---------------------------------------------------------------- builders
+# Create and start a builder owned by this run; its name is left in NEW_BUILDER.
+# This must not run in a command substitution, or the ownership record is lost.
+new_builder() {
+    local letter=$1 name="aegis-lab-$1-$short_id"
+    docker buildx inspect "$name" >/dev/null 2>&1 && die 1 "builder $name already exists"
+    stage=create_builder_$letter
+    docker buildx create --name "$name" --driver docker-container >"$run_dir/logs/builder-$letter-create.log" 2>&1 \
+        || die 1 "cannot create builder $name; see $run_dir/logs/builder-$letter-create.log"
+    owned_builders+=("$name")
+    docker buildx inspect --bootstrap "$name" >"$run_dir/logs/builder-$letter-bootstrap.log" 2>&1 \
+        || die 1 "cannot start builder $name; see $run_dir/logs/builder-$letter-bootstrap.log"
+    NEW_BUILDER=$name
+}
+
+drop_builder() {
+    local keep=() b
+    for b in "${owned_builders[@]}"; do [[ $b == "$1" ]] || keep+=("$b"); done
+    owned_builders=("${keep[@]}")
+}
+
+builder_container() {
+    docker ps --filter "name=buildx_buildkit_$1" --format '{{.Names}}' 2>/dev/null | head -n 1
+}
+
+builder_image_note() {
+    local c
+    c=$(builder_container "$1")
+    [[ -n $c ]] || { echo unavailable; return; }
+    docker inspect --format '{{.Config.Image}} {{.Image}}' "$c" 2>/dev/null || echo unavailable
+}
+
+# ---------------------------------------------------------- memory samples
+start_sampler() {
+    local file=$1 container=$2
+    (
+        set +e
+        echo "epoch_s mem_available_kb swap_free_kb buildkit_mem"
+        while :; do
+            avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+            swap=$(awk '/^SwapFree:/ {print $2}' /proc/meminfo 2>/dev/null)
+            bk=unavailable
+            if [[ -n $container ]]; then
+                bk=$(timeout 8 docker stats --no-stream --format '{{.MemUsage}}' "$container" 2>/dev/null | awk '{print $1}')
+                [[ -n $bk ]] || bk=unavailable
+            fi
+            echo "$(date +%s) ${avail:-unavailable} ${swap:-unavailable} $bk"
+            sleep "$SAMPLE_SECONDS"
+        done
+    ) >"$file" 2>/dev/null &
+    sampler_pid=$!
+}
+
+# Summarise a samples file as JSON: minimum available memory, maximum swap in
+# use against the swap seen first, and the largest BuildKit container reading.
+summarise_samples() {
+    local file=$1
+    awk '
+        function bytes(s,   n, u) {
+            if (s !~ /^[0-9.]+[KMG]iB$|^[0-9.]+B$/) return -1
+            n = s + 0
+            u = s; sub(/^[0-9.]+/, "", u)
+            if (u == "KiB") return n * 1024
+            if (u == "MiB") return n * 1048576
+            if (u == "GiB") return n * 1073741824
+            return n
+        }
+        NR == 1 { next }
+        $2 ~ /^[0-9]+$/ { n++; if (minA == "" || $2 < minA) minA = $2 }
+        $3 ~ /^[0-9]+$/ { if (swap0 == "") swap0 = $3; if (minS == "" || $3 < minS) minS = $3 }
+        { b = bytes($4); if (b >= 0 && b > maxB) maxB = b }
+        END {
+            printf "{\"samples\": %d, \"min_mem_available_kb\": %s, \"max_swap_used_since_first_sample_kb\": %s, \"max_buildkit_container_bytes\": %s}\n",
+                n + 0, (minA == "" ? "\"unavailable\"" : minA),
+                (swap0 == "" ? "\"unavailable\"" : swap0 - minS),
+                (maxB == "" ? "\"unavailable\"" : sprintf("%.0f", maxB))
+        }' "$file"
+}
+
+# ------------------------------------------------------------ check helpers
+cur_row=
+row_checks_failed=0
+
+record_check() {
+    local name=$1 pass=$2 expected=$3 actual=$4
+    jq -nc --arg row "$cur_row" --arg name "$name" --argjson pass "$pass" --arg expected "$expected" --arg actual "$actual" \
+        '{row: $row, name: $name, pass: $pass, expected: $expected, actual: $actual}' >>"$checks_file"
+    if [[ $pass == true ]]; then
+        printf '  PASS  %s\n' "$name"
+    else
+        printf '  FAIL  %s (expected %s; got %s)\n' "$name" "$expected" "$actual"
+        row_checks_failed=$((row_checks_failed + 1))
+    fi
+}
+
+# run_check NAME TAG EXPECTED_STATUS EXPECTED_STDOUT_PRINTF_FORMAT STDERR_RULE [docker run options] -- ENTRYPOINT [ARGS]
+# STDERR_RULE is "empty", "any" or "contains:TEXT".
+run_check() {
+    local name=$1 tag=$2 want_status=$3 out_fmt=$4 err_rule=$5
+    shift 5
+    local -a opts=()
+    while (($#)) && [[ $1 != -- ]]; do opts+=("$1"); shift; done
+    shift
+    local entry=$1
+    shift
+    local dir="$run_dir/checks/$cur_row" st=0 ok=true why=
+    mkdir -p "$dir"
+    timeout 120 docker run --rm --network none --pull never "${opts[@]}" --entrypoint "$entry" "$tag" "$@" >"$dir/$name.out" 2>"$dir/$name.err" || st=$?
+    printf '%s\n' "$st" >"$dir/$name.status"
+    [[ $st == "$want_status" ]] || { ok=false; why="status $st"; }
+    if [[ $out_fmt != - ]]; then
+        # shellcheck disable=SC2059
+        printf "$out_fmt" >"$dir/$name.expected-out"
+        cmp -s "$dir/$name.out" "$dir/$name.expected-out" || { ok=false; why="$why stdout differs"; }
+    fi
+    case $err_rule in
+        empty) [[ ! -s $dir/$name.err ]] || { ok=false; why="$why stderr not empty"; } ;;
+        contains:*) grep -qF -- "${err_rule#contains:}" "$dir/$name.err" || { ok=false; why="$why stderr lacks '${err_rule#contains:}'"; } ;;
+        any) ;;
+    esac
+    record_check "$name" "$ok" "status $want_status, stdout ${out_fmt//\\n/\\\\n}, stderr $err_rule" "${why:-as expected}"
+}
+
+check_image() {
+    local comp=$1 tag=$2 dir="$run_dir/checks/$cur_row" labels info want_commit want_obj want_tag b
+    mkdir -p "$dir"
+    local ucomp=${comp^^}
+    want_commit=${V[${ucomp}_COMMIT]}
+    want_obj=${V[${ucomp}_TAG_OBJECT]:-}
+    want_tag=${V[${ucomp}_TAG]}
+
+    labels=$(docker image inspect --format '{{json .Config.Labels}}' "$tag") || labels='{}'
+    printf '%s\n' "$labels" >"$dir/labels.json"
+    local ok=true got
+    got=$(jq -r '."org.opencontainers.image.revision" // "missing"' <<<"$labels")
+    [[ $got == "$want_commit" ]] || ok=false
+    record_check label_revision "$ok" "$want_commit" "$got"
+    ok=true; got=$(jq -r '."org.opencontainers.image.version" // "missing"' <<<"$labels")
+    [[ $got == "$want_tag" ]] || ok=false
+    record_check label_version "$ok" "$want_tag" "$got"
+    ok=true; got=$(jq -r '."aegis.lab.base" // "missing"' <<<"$labels")
+    [[ $got == "$base_ref" ]] || ok=false
+    record_check label_base "$ok" "$base_ref" "$got"
+
+    run_check build_info "$tag" 0 - any -- /bin/cat /opt/aegis-lab/build-info.txt
+    info="$dir/build-info.txt"
+    cp "$dir/build_info.out" "$info"
+    ok=true; got=$(awk -F= '$1 == "commit" {print $2}' "$info")
+    [[ $got == "$want_commit" ]] || ok=false
+    record_check build_info_commit "$ok" "$want_commit" "${got:-missing}"
+    if [[ -n $want_obj ]]; then
+        ok=true; got=$(awk -F= '$1 == "tag_object" {print $2}' "$info")
+        [[ $got == "$want_obj" ]] || ok=false
+        record_check build_info_tag_object "$ok" "$want_obj" "${got:-missing}"
+    fi
+    run_check packages "$tag" 0 - any -- /bin/cat /opt/aegis-lab/packages.txt
+
+    if [[ $comp == open5gs ]]; then
+        for b in nrfd scpd amfd smfd upfd ausfd udmd udrd pcfd; do
+            run_check "version_open5gs-$b" "$tag" 0 "Open5GS ${V[OPEN5GS_TAG]}\n\n" empty -- "/opt/open5gs/bin/open5gs-$b" -v
+        done
+        run_check linkage "$tag" 0 - any -- /bin/sh -c 'for f in /opt/open5gs/bin/*; do ldd "$f"; done'
+        run_check file_hashes "$tag" 0 - any -- /bin/sh -c 'cd /opt/open5gs && find . -type f -exec sha256sum {} + | sort -k2'
+    else
+        for b in nr-gnb nr-ue nr-cli; do
+            run_check "version_$b" "$tag" 1 "${V[UERANSIM_TAG]}\n" empty -- "/opt/ueransim/bin/$b" --version
+        done
+        run_check linkage "$tag" 0 - any -- /bin/sh -c 'for f in /opt/ueransim/bin/nr-gnb /opt/ueransim/bin/nr-ue /opt/ueransim/bin/nr-cli /opt/ueransim/lib/libdevbnd.so /opt/ueransim/libexec/aegis-bind-probe; do ldd "$f"; done'
+        run_check file_hashes "$tag" 0 - any -- /bin/sh -c 'cd /opt/ueransim && find . -type f -exec sha256sum {} + | sort -k2'
+        local probe=/opt/ueransim/libexec/aegis-bind-probe
+        run_check binder_unwrapped "$tag" 0 '0.0.0.0\n' empty -- "$probe"
+        run_check binder_wrapped "$tag" 0 '127.0.0.1\n' empty -- /opt/ueransim/bin/nr-binder 127.0.0.1 "$probe"
+        run_check binder_wrapped_other_directory "$tag" 0 '127.0.0.1\n' empty --workdir /tmp -- /opt/ueransim/bin/nr-binder 127.0.0.1 "$probe"
+        run_check binder_missing_library_fails "$tag" 66 '' 'contains:cannot read /nonexistent/libdevbnd.so' \
+            -e AEGIS_DEVBND_LIB=/nonexistent/libdevbnd.so -- /opt/ueransim/bin/nr-binder 127.0.0.1 "$probe"
+        # Control: the unmodified upstream script, run from another directory, loads no
+        # library, prints a loader warning and still exits 0 with the wildcard address.
+        run_check binder_upstream_wrong_directory_control "$tag" 0 '0.0.0.0\n' 'contains:libdevbnd.so' \
+            --workdir /tmp -- /opt/ueransim/libexec/nr-binder.upstream 127.0.0.1 "$probe"
+    fi
+
+    # The linkage output must not contain an unresolved library.
+    if grep -q 'not found' "$dir/linkage.out"; then
+        record_check linkage_resolved false "no 'not found' lines" "$(grep -c 'not found' "$dir/linkage.out") unresolved"
+    else
+        record_check linkage_resolved true "no 'not found' lines" "none"
+    fi
+    cp "$dir/file_hashes.out" "$dir/files.sha256"
+}
+
+# ------------------------------------------------------------- one build
+build_args() {
+    local comp=$1 ucomp=${1^^}
+    printf '%s\n' \
+        --build-arg "BASE_IMAGE_REF=$base_ref" \
+        --build-arg "${ucomp}_REPO_URL=${V[${ucomp}_REPO_URL]}" \
+        --build-arg "${ucomp}_TAG=${V[${ucomp}_TAG]}" \
+        --build-arg "${ucomp}_TAG_OBJECT=${V[${ucomp}_TAG_OBJECT]:-}" \
+        --build-arg "${ucomp}_COMMIT=${V[${ucomp}_COMMIT]}" \
+        --build-arg "BUILD_JOBS=$jobs"
+}
+
+# build_one COMPONENT MODE BUILDER_NAME
+build_one() {
+    local comp=$1 bmode=$2 builder=$3
+    cur_row="$comp-$bmode"
+    row_checks_failed=0
+    local tag="aegis-lab/$comp:$bmode-$short_id" log="$run_dir/logs/$cur_row.log" iid_file="$run_dir/$cur_row.iid"
+    local -a args=() cache=()
+    mapfile -t args < <(build_args "$comp")
+    [[ $bmode == warm ]] || cache=(--no-cache)
+
+    echo "== $comp $bmode build (builder $builder, $jobs jobs) =="
+    stage="build:$cur_row"
+    local t0 t1 rc=0 container
+    container=$(builder_container "$builder")
+    start_sampler "$run_dir/memory/$cur_row.samples" "$container"
+    cp /proc/meminfo "$run_dir/memory/$cur_row.meminfo-before" 2>/dev/null || true
+    t0=$(date +%s.%N)
+    docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" \
+        --file "lab/build/Dockerfile.$comp" --target runtime --progress=plain \
+        "${cache[@]}" "${args[@]}" --iidfile "$iid_file" --load --tag "$tag" lab/build >"$log" 2>&1 || rc=$?
+    t1=$(date +%s.%N)
+    cp /proc/meminfo "$run_dir/memory/$cur_row.meminfo-after" 2>/dev/null || true
+    stop_sampler
+    local elapsed mem
+    elapsed=$(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.1f", b - a}')
+    mem=$(summarise_samples "$run_dir/memory/$cur_row.samples" 2>/dev/null) || mem=
+    jq -e . <<<"$mem" >/dev/null 2>&1 || mem='{"samples": 0, "min_mem_available_kb": "unavailable", "max_swap_used_since_first_sample_kb": "unavailable", "max_buildkit_container_bytes": "unavailable"}'
+
+    local cached executed
+    cached=$(grep -cE '^#[0-9]+ CACHED' "$log" || true)
+    executed=$(grep -cE '^#[0-9]+ DONE ' "$log" || true)
+
+    if ((rc != 0)); then
+        local exit_code
+        if grep -q 'PIN-MISMATCH' "$log"; then
+            echo "  The pinned source did not match versions.env:" >&2
+            grep 'PIN-MISMATCH' "$log" | sort -u >&2
+            failure_stage="pin_verification:$cur_row"
+            exit_code=4
+        else
+            echo "  The build failed (docker exit status $rc). Last lines of $log:" >&2
+            tail -n 25 "$log" >&2
+            failure_stage="build:$cur_row"
+            exit_code=1
+        fi
+        jq -nc --arg row "$cur_row" --arg comp "$comp" --arg mode "$bmode" --arg builder "$builder" --arg tag "$tag" \
+            --argjson rc "$rc" --argjson elapsed "$elapsed" --argjson mem "$mem" --argjson cached "$cached" --argjson executed "$executed" \
+            '{row: $row, component: $comp, mode: $mode, builder: $builder, tag: $tag, built: false, docker_exit_status: $rc,
+              elapsed_s: $elapsed, memory: $mem, cached_steps: $cached, executed_steps: $executed}' >>"$rows_file"
+        exit "$exit_code"
+    fi
+
+    local image_id iid size
+    image_id=$(docker image inspect --format '{{.Id}}' "$tag") || { failure_stage="inspect:$cur_row"; die 1 "cannot inspect $tag"; }
+    iid=$(cat "$iid_file" 2>/dev/null || echo unavailable)
+    size=$(docker image inspect --format '{{.Size}}' "$tag" 2>/dev/null || echo unavailable)
+    echo "  built $tag: image ID $image_id, ${elapsed}s, $cached cached and $executed executed steps"
+
+    stage="checks:$cur_row"
+    check_image "$comp" "$tag"
+
+    local info_json='{}'
+    if [[ -s "$run_dir/checks/$cur_row/build-info.txt" ]]; then
+        info_json=$(jq -Rn '[inputs | select(contains("=")) | {key: (split("=")[0]), value: (split("=")[1:] | join("="))}] | from_entries' <"$run_dir/checks/$cur_row/build-info.txt")
+    fi
+    local files_sha=unavailable
+    [[ -s "$run_dir/checks/$cur_row/files.sha256" ]] && files_sha=$(hash_of "$run_dir/checks/$cur_row/files.sha256")
+    local passed=true
+    ((row_checks_failed == 0)) || passed=false
+    jq -nc --arg row "$cur_row" --arg comp "$comp" --arg mode "$bmode" --arg builder "$builder" --arg tag "$tag" \
+        --arg image_id "$image_id" --arg iid "$iid" --arg size "$size" --arg bk "$(builder_image_note "$builder")" \
+        --argjson elapsed "$elapsed" --argjson mem "$mem" --argjson cached "$cached" --argjson executed "$executed" \
+        --argjson nocache "$([[ $bmode == warm ]] && echo false || echo true)" --argjson info "$info_json" \
+        --arg files_sha "$files_sha" --argjson passed "$passed" --argjson failed "$row_checks_failed" \
+        '{row: $row, component: $comp, mode: $mode, builder: $builder, builder_image: $bk, tag: $tag, built: true,
+          no_cache: $nocache, elapsed_s: $elapsed, cached_steps: $cached, executed_steps: $executed,
+          image_id: $image_id, buildkit_iid: $iid, ids_reported_equal: ($image_id == $iid), size_bytes: $size,
+          memory: $mem, build_info: $info, installed_files_sha256_of_listing: $files_sha,
+          checks_passed: $passed, checks_failed: $failed}' >>"$rows_file"
+
+    if ((row_checks_failed > 0)); then
+        failure_stage="checks:$cur_row"
+        echo "  $row_checks_failed check(s) failed for $cur_row; evidence is in $run_dir/checks/$cur_row" >&2
+        exit 1
+    fi
+}
+
+# -------------------------------------------------------------- self-test
+# Run the verification stage only. A control with the correct pin must print
+# PIN-OK; the same command with only the expected commit replaced must exit
+# with status 42 and print a commit mismatch whose actual value is the pinned
+# commit. Anything else (a network error, another failure, unexpected success)
+# fails the test.
+selftest_one() {
+    local comp=$1 builder=$2 ucomp=${1^^}
+    local real=${V[${ucomp}_COMMIT]} wrong=0000000000000000000000000000000000000000
+    local -a args=() bad=()
+    mapfile -t args < <(build_args "$comp")
+    local i
+    for i in "${args[@]}"; do
+        if [[ $i == "${ucomp}_COMMIT=$real" ]]; then bad+=("${ucomp}_COMMIT=$wrong"); else bad+=("$i"); fi
+    done
+    cur_row="selftest-$comp"
+    stage="selftest:$comp"
+    echo "== pin self-test: $comp =="
+    local ctl="$run_dir/logs/$cur_row-control.log" neg="$run_dir/logs/$cur_row-wrong-pin.log" rc_ctl=0 rc_neg=0
+    docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
+        --target source --progress=plain --no-cache "${args[@]}" lab/build >"$ctl" 2>&1 || rc_ctl=$?
+    docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
+        --target source --progress=plain --no-cache "${bad[@]}" lab/build >"$neg" 2>&1 || rc_neg=$?
+
+    local ok=true got
+    got="status $rc_ctl"
+    grep -qE "PIN-OK component=$comp .*commit=$real( |$)" "$ctl" || got="$got, no PIN-OK line"
+    [[ $rc_ctl == 0 && $got == "status 0" ]] || ok=false
+    record_check "selftest_${comp}_control_passes" "$ok" "status 0 and a PIN-OK line for $real" "$got"
+
+    ok=true
+    got="status $rc_neg"
+    ((rc_neg != 0)) || ok=false
+    grep -q 'exit code: 42' "$neg" || { ok=false; got="$got, no 'exit code: 42'"; }
+    grep -q "PIN-MISMATCH component=$comp field=commit expected=$wrong actual=$real" "$neg" || { ok=false; got="$got, no commit-mismatch line with actual=$real"; }
+    if grep -v 'field=commit' < <(grep 'PIN-MISMATCH' "$neg" || true) >/dev/null; then ok=false; got="$got, an unexpected field also mismatched"; fi
+    if grep -q 'PIN-OK' "$neg"; then ok=false; got="$got, PIN-OK was printed"; fi
+    record_check "selftest_${comp}_wrong_pin_rejected" "$ok" "exit 42 and a commit mismatch (expected $wrong, actual $real)" "$got"
+    if [[ $ok == false ]]; then
+        failure_stage="selftest:$comp"
+        echo "  Last lines of $neg:" >&2
+        tail -n 15 "$neg" >&2
+    fi
+}
+
+# ------------------------------------------------------------------- main
+comps=()
+case $component in
+    all) comps=(open5gs ueransim) ;;
+    *) comps=("$component") ;;
+esac
+
+echo "Attempt $attempt_id (series $series), revision $git_sha, tree $tree_state."
+echo "Base image: $base_ref (from $bases_origin)."
+
+if ((do_selftest)); then
+    new_builder S
+    builder_s=$NEW_BUILDER
+    for c in "${comps[@]}"; do
+        selftest_one "$c" "$builder_s"
+    done
+    if ((row_checks_failed > 0)); then
+        die 5 "the wrong-pin self-test did not fail for the expected cause; see $run_dir/logs"
+    fi
+    echo "Self-test passed: a wrong expected commit is rejected, and the control passes."
+    stage="done"
+    exit 0
+fi
+
+do_cold=0 do_warm=0 do_clean=0
+case $mode in
+    all) do_cold=1 do_warm=1 do_clean=1 ;;
+    cold) do_cold=1 ;;
+    warm) do_cold=1 do_warm=1 ;;
+    clean) do_clean=1 ;;
+esac
+
+if ((do_cold)); then
+    new_builder A
+    builder_a=$NEW_BUILDER
+    for c in "${comps[@]}"; do
+        build_one "$c" cold "$builder_a"
+        if ((do_warm)); then build_one "$c" warm "$builder_a"; fi
+    done
+    stage=remove_builder_A
+    if remove_builder "$builder_a"; then
+        drop_builder "$builder_a"
+    else
+        cleanup_note="builder $builder_a was not fully removed; see logs/cleanup.log"
+    fi
+fi
+if ((do_clean)); then
+    new_builder B
+    builder_b=$NEW_BUILDER
+    for c in "${comps[@]}"; do
+        build_one "$c" clean "$builder_b"
+    done
+fi
+
+# Compare installed files across the rows of each component. Report only.
+stage=compare
+for c in "${comps[@]}"; do
+    ref=
+    for m in cold warm clean; do
+        f="$run_dir/checks/$c-$m/files.sha256"
+        [[ -s $f ]] || continue
+        if [[ -z $ref ]]; then
+            ref=$f
+            ref_mode=$m
+        elif cmp -s "$ref" "$f"; then
+            echo "$c: installed files in $m are byte-identical to $ref_mode"
+        else
+            echo "$c: installed files in $m differ from $ref_mode; compare $ref and $f"
+        fi
+    done
+done
+
+stage="done"
+echo "All requested builds and checks passed."

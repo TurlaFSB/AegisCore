@@ -1,0 +1,134 @@
+# Open5GS source build for the AegisCore lab.
+#
+# Stages
+#   source   clone the pinned tag and verify the checkout (stops here for the
+#            pin self-test: docker build --target source)
+#   build    compile the verified checkout
+#   runtime  installed binaries and shared libraries
+#
+# BASE_IMAGE_REF must be a digest reference. scripts/build-lab.sh supplies every
+# build argument from lab/versions.env; do not build this file by hand.
+
+ARG BASE_IMAGE_REF
+FROM ${BASE_IMAGE_REF} AS source
+
+ARG OPEN5GS_REPO_URL
+ARG OPEN5GS_TAG
+ARG OPEN5GS_TAG_OBJECT
+ARG OPEN5GS_COMMIT
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+# Clone the tag, then fail with status 42 unless the tag object and the peeled
+# commit match what versions.env expects. The mismatch line is machine-read by
+# scripts/build-lab.sh.
+RUN set -eu; \
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$OPEN5GS_TAG" "$OPEN5GS_REPO_URL" /src/open5gs; \
+    cd /src/open5gs; \
+    tag_ref="refs/tags/$OPEN5GS_TAG"; \
+    actual_commit=$(git rev-parse "$tag_ref^{commit}"); \
+    actual_tag_object=$(git rev-parse "$tag_ref"); \
+    actual_tag_type=$(git cat-file -t "$tag_ref"); \
+    actual_head=$(git rev-parse HEAD); \
+    dirty=$(git status --porcelain --untracked-files=all | wc -l); \
+    rc=0; \
+    if [ "$actual_commit" != "$OPEN5GS_COMMIT" ]; then \
+        echo "PIN-MISMATCH component=open5gs field=commit expected=$OPEN5GS_COMMIT actual=$actual_commit" >&2; rc=42; \
+    fi; \
+    if [ -n "$OPEN5GS_TAG_OBJECT" ] && [ "$actual_tag_object" != "$OPEN5GS_TAG_OBJECT" ]; then \
+        echo "PIN-MISMATCH component=open5gs field=tag_object expected=$OPEN5GS_TAG_OBJECT actual=$actual_tag_object" >&2; rc=42; \
+    fi; \
+    if [ "$actual_head" != "$actual_commit" ]; then \
+        echo "PIN-MISMATCH component=open5gs field=checkout_head expected=$actual_commit actual=$actual_head" >&2; rc=42; \
+    fi; \
+    if [ "$dirty" != 0 ]; then \
+        echo "PIN-MISMATCH component=open5gs field=work_tree_changes expected=0 actual=$dirty" >&2; rc=42; \
+    fi; \
+    [ "$rc" -eq 0 ] || exit "$rc"; \
+    echo "PIN-OK component=open5gs tag=$OPEN5GS_TAG tag_type=$actual_tag_type tag_object=$actual_tag_object commit=$actual_commit"
+
+FROM source AS build
+
+ARG OPEN5GS_TAG
+ARG BASE_IMAGE_REF
+ARG BUILD_JOBS=2
+ARG DEBIAN_FRONTEND=noninteractive
+
+# The package list follows the upstream Ubuntu build image (docker/ubuntu/noble
+# in the pinned tag). Versions come from the Ubuntu archive at build time and
+# are recorded in /opt/aegis-lab/build-info.txt and packages.txt.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        build-essential ninja-build meson cmake pkg-config flex bison \
+        libsctp-dev libgnutls28-dev libgcrypt-dev libssl-dev libidn-dev \
+        libmongoc-dev libbson-dev libyaml-dev libmicrohttpd-dev \
+        libcurl4-gnutls-dev libnghttp2-dev libtins-dev libtalloc-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# meson fetches four subprojects from GitHub while configuring (see
+# subprojects/*.wrap in the pinned tag). Three are pinned to tags and one,
+# prometheus-client-c, to a branch, so their commits can move. The resolved
+# commits are recorded below and by scripts/build-lab.sh. The cmake subproject
+# installs its library below lib/x86_64-linux-gnu whatever --libdir says, so the
+# runtime stage registers both directories with the dynamic loader.
+WORKDIR /src/open5gs
+RUN set -eu; \
+    meson setup build --prefix=/opt/open5gs --libdir=lib --buildtype=release; \
+    ninja -C build -j "$BUILD_JOBS"; \
+    DESTDIR=/stage meson install -C build --no-rebuild
+
+# Build facts for evidence. No timestamps, so equal inputs give equal files.
+RUN set -eu; \
+    mkdir -p /stage/opt/aegis-lab; \
+    { \
+      echo "component=open5gs"; \
+      echo "tag=$OPEN5GS_TAG"; \
+      echo "tag_object=$(git rev-parse "refs/tags/$OPEN5GS_TAG")"; \
+      echo "commit=$(git rev-parse HEAD)"; \
+      echo "base_ref=$BASE_IMAGE_REF"; \
+      echo "build_jobs=$BUILD_JOBS"; \
+      echo "gcc=$(gcc --version | head -n 1)"; \
+      echo "meson=$(meson --version)"; \
+      echo "ninja=$(ninja --version)"; \
+      echo "cmake=$(cmake --version | head -n 1)"; \
+      for d in subprojects/*/; do \
+          if [ -e "$d.git" ]; then echo "subproject.$(basename "$d")=$(git -C "$d" rev-parse HEAD)"; fi; \
+      done; \
+    } > /stage/opt/aegis-lab/build-info.txt
+
+FROM ${BASE_IMAGE_REF} AS runtime
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG OPEN5GS_REPO_URL
+ARG OPEN5GS_TAG
+ARG OPEN5GS_COMMIT
+ARG BASE_IMAGE_REF
+
+# Stable labels only: inputs, never a run ID or timestamp.
+LABEL org.opencontainers.image.title="aegis-lab-open5gs" \
+      org.opencontainers.image.source="${OPEN5GS_REPO_URL}" \
+      org.opencontainers.image.version="${OPEN5GS_TAG}" \
+      org.opencontainers.image.revision="${OPEN5GS_COMMIT}" \
+      aegis.lab.component="open5gs" \
+      aegis.lab.base="${BASE_IMAGE_REF}"
+
+# Runtime libraries for the daemons, plus iproute2 for the TUN setup that a
+# later task performs. Dependencies such as libpcap come in through these.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        libsctp1 libgnutls30t64 libgcrypt20 libssl3t64 libidn12 \
+        libmongoc-1.0-0t64 libbson-1.0-0t64 libyaml-0-2 libmicrohttpd12t64 \
+        libcurl3t64-gnutls libnghttp2-14 libtalloc2 libtins4.5 iproute2 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /stage/opt/open5gs /opt/open5gs
+COPY --from=build /stage/opt/aegis-lab /opt/aegis-lab
+
+RUN printf '%s\n' /opt/open5gs/lib /opt/open5gs/lib/x86_64-linux-gnu > /etc/ld.so.conf.d/open5gs.conf \
+ && ldconfig \
+ && dpkg-query -W > /opt/aegis-lab/packages.txt
+
+ENV PATH=/opt/open5gs/bin:$PATH
