@@ -10,6 +10,12 @@ AegisCore studies that question from the subscriber's point of view. The propose
 
 > **Research status** — The container networking preflight is runnable on `dev`. The 5G deployment, decision policies and phone-side measurements are planned. A passing preflight establishes host prerequisites only.
 
+## The operational problem
+
+A network operations engineer must decide whether an approved maintenance job can start and whether service has recovered enough to close it. Connections can change after approval. A restarted component can report that it is running before anyone has confirmed that users can send and receive data. Closing a job too early may leave users without service. Waiting needlessly uses up the maintenance window.
+
+The candidate users are core-network operations and service-assurance engineers, and lab operators who must confirm that a test network is ready for the next experiment. No organization has yet confirmed this difficulty. Public industry material shows that operators invest in automated upgrade acceptance, subscriber-level monitoring and session handling during maintenance, which supports the sector as a setting but does not show that any one operator has this problem. Practitioner consultation is pending. The lab uses synthetic subscribers and an isolated 5G core, and its results concern maintenance decisions, not the quality of any model or the performance of a deployed 6G network.
+
 ## What works today
 
 | Capability | Status | Evidence or acceptance criterion |
@@ -158,6 +164,10 @@ Register one simulated phone (UE), establish a protocol data unit (PDU) session 
 Consider maintenance on a path shared by some sessions. In one trial the active phone depends on that path. In a matched trial the phone uses another path. Keep the request, target, active phone count and offered traffic fixed. Vary the age of the observations available to the decision policy.
 
 A useful comparison must ask whether **counting sessions on the affected path** already makes the same decision as Guard. Likewise, a detector should be compared with a process check and an active probe with equivalent path coverage. These are proposed comparisons for the pilot.
+
+With one gateway that carries every session, a policy that checks for any dependent session and one that checks a current affected-session count make the same decision when both see equally fresh, complete observations. The pilot therefore treats **early versus refreshed session count** as its main prevention question, and reports Guard against a refreshed count as a likely tie unless extra information is named and given to both. A single gateway restart also affects every session, so the pilot cannot show continued service for an unaffected active phone. Its scope is timing and recovery.
+
+The first recovery question is whether an engineer can close a job. Record action start, process readiness, the first independently observed successful transfer and a stable recovery window, defined before the run. A job that does not recover within the window stays unresolved. Whether the lab can show a process reporting ready while the phone still has no data is not yet verified.
 
 | Question | Measure | Interpretation |
 |---|---|---|
