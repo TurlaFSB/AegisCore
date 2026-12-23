@@ -490,14 +490,20 @@ base_ref=${V[BASE_IMAGE_REF]}
 # Create and start a builder owned by this run; its name is left in NEW_BUILDER.
 # This must not run in a command substitution, or the ownership record is lost.
 new_builder() {
-    local letter=$1 name="aegis-lab-$1-$builder_suffix" c v
+    local letter=$1 name="aegis-lab-${1,,}-$builder_suffix" c v
     if docker buildx inspect "$name" >/dev/null 2>&1; then die 1 "builder $name already exists"; fi
     stage=create_builder_$letter
     docker buildx create --name "$name" --driver docker-container >"$run_dir/logs/builder-$letter-create.log" 2>&1 \
         || die 1 "cannot create builder $name; see $run_dir/logs/builder-$letter-create.log"
     owned_builders+=("$name")
-    docker buildx inspect --bootstrap "$name" >"$run_dir/logs/builder-$letter-bootstrap.log" 2>&1 \
-        || die 1 "cannot start builder $name; see $run_dir/logs/builder-$letter-bootstrap.log"
+    # A stalled container creation in Docker Desktop must fail, not wait forever.
+    local boot_rc=0
+    timeout --kill-after=10 300 docker buildx inspect --bootstrap "$name" >"$run_dir/logs/builder-$letter-bootstrap.log" 2>&1 || boot_rc=$?
+    if ((boot_rc == 124 || boot_rc == 137)); then
+        die 1 "builder $name did not start within 300 seconds (Docker Desktop may be stalled); see $run_dir/logs/builder-$letter-bootstrap.log"
+    elif ((boot_rc != 0)); then
+        die 1 "cannot start builder $name; see $run_dir/logs/builder-$letter-bootstrap.log"
+    fi
     # Record the container and state volumes that now belong to this builder, by
     # exact name, so cleanup can prove those resources are gone.
     c=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -Ex "buildx_buildkit_${name}[0-9]+" | head -n 1 || true)
