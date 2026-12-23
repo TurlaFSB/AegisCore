@@ -139,7 +139,8 @@ preflight_sha=$(hash_of scripts/preflight.sh)
 declare -A V=()
 declare -A ALLOWED=([OPEN5GS_REPO_URL]=1 [OPEN5GS_TAG]=1 [OPEN5GS_TAG_OBJECT]=1 [OPEN5GS_COMMIT]=1
     [UERANSIM_REPO_URL]=1 [UERANSIM_TAG]=1 [UERANSIM_TAG_OBJECT]=1 [UERANSIM_COMMIT]=1
-    [TARGET_PLATFORM]=1 [BASE_IMAGE_NAME]=1 [BASE_IMAGE_REF]=1)
+    [TARGET_PLATFORM]=1 [BASE_IMAGE_NAME]=1 [BASE_IMAGE_REF]=1
+    [BUILDKIT_IMAGE_REF]=1)
 
 env_line_re='^([A-Z0-9_]+)=([A-Za-z0-9._:/@+-]*)$'
 
@@ -188,12 +189,13 @@ if [[ -n $bases_file ]]; then
     bases_origin="operator file sha256:$bases_file_sha"
 fi
 
-for key in OPEN5GS_REPO_URL OPEN5GS_TAG OPEN5GS_COMMIT UERANSIM_REPO_URL UERANSIM_TAG UERANSIM_COMMIT TARGET_PLATFORM BASE_IMAGE_NAME BASE_IMAGE_REF; do
+for key in OPEN5GS_REPO_URL OPEN5GS_TAG OPEN5GS_COMMIT UERANSIM_REPO_URL UERANSIM_TAG UERANSIM_COMMIT TARGET_PLATFORM BASE_IMAGE_NAME BASE_IMAGE_REF BUILDKIT_IMAGE_REF; do
     [[ -n ${V[$key]:-} ]] || die 2 "lab/versions.env does not set $key"
 done
 [[ ${V[OPEN5GS_COMMIT]} =~ ^[0-9a-f]{40}$ && ${V[UERANSIM_COMMIT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "the expected commits must be 40 lowercase hex characters"
 [[ -z ${V[OPEN5GS_TAG_OBJECT]:-} || ${V[OPEN5GS_TAG_OBJECT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "OPEN5GS_TAG_OBJECT must be empty or 40 hex characters"
 [[ -z ${V[UERANSIM_TAG_OBJECT]:-} || ${V[UERANSIM_TAG_OBJECT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "UERANSIM_TAG_OBJECT must be empty or 40 hex characters"
+[[ ${V[BUILDKIT_IMAGE_REF]} =~ ^moby/buildkit@sha256:[0-9a-f]{64}$ ]] || die 2 "BUILDKIT_IMAGE_REF must be moby/buildkit@sha256:<64 hex>"
 [[ ${V[TARGET_PLATFORM]} == linux/amd64 ]] || die 2 "only linux/amd64 is supported, not ${V[TARGET_PLATFORM]}"
 [[ ${V[BASE_IMAGE_NAME]} =~ ^[a-z0-9._/-]+:[A-Za-z0-9._-]+$ ]] || die 2 "BASE_IMAGE_NAME must look like name:tag"
 if [[ ${V[BASE_IMAGE_REF]} != UNRESOLVED ]]; then
@@ -304,32 +306,38 @@ stop_sampler() {
     fi
 }
 
-# Remove a builder this run created. Buildx removes the builder and its state;
-# nothing is deleted by name here. Removal counts as done only when successful
-# inventories of builders, containers and volumes show neither the exact builder
-# name nor the container and volumes recorded when it was created. A failed
-# inventory is not proof of absence.
+# Remove a builder this run created. With the remote driver buildx only forgets
+# the builder, so its BuildKit container and state volume are removed here, by
+# the exact names this run gave them. Removal counts as done only when successful
+# inventories of builders, containers and volumes show none of those names. A
+# failed or timed-out inventory is not proof of absence.
 remove_builder() {
     local b=$1 phase=$2 log="$run_dir/logs/cleanup.log" ok=true problems=() listing n v
-    local ctr=${BUILDER_CTR[$b]:-buildx_buildkit_${b}0}
+    local ctr=${BUILDER_CTR[$b]:-$b-buildkit}
     local -a vols=()
-    read -r -a vols <<<"${BUILDER_VOLS[$b]:-buildx_buildkit_${b}0_state}"
+    read -r -a vols <<<"${BUILDER_VOLS[$b]:-$b-state}"
     {
         echo "== $phase: remove builder $b"
-        docker buildx rm --force "$b"
+        timeout --kill-after=5 60 docker buildx rm --force "$b"
         echo "buildx rm status $?"
+        timeout --kill-after=5 60 docker rm --force --volumes "$ctr"
+        echo "container rm status $?"
+        for v in "${vols[@]}"; do
+            timeout --kill-after=5 60 docker volume rm "$v"
+            echo "volume rm status $?"
+        done
     } >>"$log" 2>&1 || true
-    if listing=$(docker buildx ls --format '{{.Name}}' 2>>"$log"); then
+    if listing=$(timeout 60 docker buildx ls --format '{{.Name}}' 2>>"$log"); then
         ! grep -Fxq -- "$b" <<<"$listing" || { ok=false; problems+=("builder still listed"); }
     else
         ok=false; problems+=("builder inventory failed")
     fi
-    if listing=$(docker ps -a --format '{{.Names}}' 2>>"$log"); then
+    if listing=$(timeout 60 docker ps -a --format '{{.Names}}' 2>>"$log"); then
         ! grep -Fxq -- "$ctr" <<<"$listing" || { ok=false; problems+=("container $ctr still present"); }
     else
         ok=false; problems+=("container inventory failed")
     fi
-    if listing=$(docker volume ls -q 2>>"$log"); then
+    if listing=$(timeout 60 docker volume ls -q 2>>"$log"); then
         for v in "${vols[@]}"; do
             ! grep -Fxq -- "$v" <<<"$listing" || { ok=false; problems+=("volume $v still present"); }
         done
@@ -490,27 +498,36 @@ base_ref=${V[BASE_IMAGE_REF]}
 # Create and start a builder owned by this run; its name is left in NEW_BUILDER.
 # This must not run in a command substitution, or the ownership record is lost.
 new_builder() {
-    local letter=$1 name="aegis-lab-${1,,}-$builder_suffix" c v
-    if docker buildx inspect "$name" >/dev/null 2>&1; then die 1 "builder $name already exists"; fi
+    local letter=$1 name="aegis-lab-${1,,}-$builder_suffix"
+    local ctr="$name-buildkit" vol="$name-state" image=${V[BUILDKIT_IMAGE_REF]} listing
+    local log="$run_dir/logs/builder-$letter-create.log"
     stage=create_builder_$letter
-    docker buildx create --name "$name" --driver docker-container >"$run_dir/logs/builder-$letter-create.log" 2>&1 \
-        || die 1 "cannot create builder $name; see $run_dir/logs/builder-$letter-create.log"
+    # None of the three names may exist already, or cleanup could remove
+    # something this run did not create.
+    listing=$(timeout 60 docker buildx ls --format '{{.Name}}') || die 1 "cannot list builders"
+    ! grep -Fxq -- "$name" <<<"$listing" || die 1 "builder $name already exists"
+    listing=$(timeout 60 docker ps -a --format '{{.Names}}') || die 1 "cannot list containers"
+    ! grep -Fxq -- "$ctr" <<<"$listing" || die 1 "container $ctr already exists"
+    listing=$(timeout 60 docker volume ls -q) || die 1 "cannot list volumes"
+    ! grep -Fxq -- "$vol" <<<"$listing" || die 1 "volume $vol already exists"
+    timeout --kill-after=10 600 docker pull "$image" >"$log" 2>&1 || die 1 "cannot pull $image; see $log"
+    # Claim the names before creating anything, so a partial start is cleaned up.
     owned_builders+=("$name")
-    # A stalled container creation in Docker Desktop must fail, not wait forever.
+    BUILDER_CTR[$name]=$ctr
+    BUILDER_VOLS[$name]=$vol
+    timeout --kill-after=10 60 docker volume create "$vol" >>"$log" 2>&1 || die 1 "cannot create volume $vol; see $log"
+    # BuildKit is started directly and attached with the remote driver. On the
+    # project laptop the docker-container driver stalled while creating it.
+    timeout --kill-after=10 120 docker run --detach --privileged --pull never --name "$ctr" \
+        --volume "$vol:/var/lib/buildkit" "$image" >>"$log" 2>&1 || die 1 "cannot start container $ctr; see $log"
+    timeout --kill-after=10 60 docker buildx create --name "$name" --driver remote "docker-container://$ctr" >>"$log" 2>&1 \
+        || die 1 "cannot create builder $name; see $log"
     local boot_rc=0
     timeout --kill-after=10 300 docker buildx inspect --bootstrap "$name" >"$run_dir/logs/builder-$letter-bootstrap.log" 2>&1 || boot_rc=$?
     if ((boot_rc == 124 || boot_rc == 137)); then
         die 1 "builder $name did not start within 300 seconds (Docker Desktop may be stalled); see $run_dir/logs/builder-$letter-bootstrap.log"
     elif ((boot_rc != 0)); then
         die 1 "cannot start builder $name; see $run_dir/logs/builder-$letter-bootstrap.log"
-    fi
-    # Record the container and state volumes that now belong to this builder, by
-    # exact name, so cleanup can prove those resources are gone.
-    c=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -Ex "buildx_buildkit_${name}[0-9]+" | head -n 1 || true)
-    if [[ -n $c ]]; then
-        BUILDER_CTR[$name]=$c
-        v=$(docker inspect --format '{{range .Mounts}}{{if .Name}}{{.Name}} {{end}}{{end}}' "$c" 2>/dev/null || true)
-        [[ -z $v ]] || BUILDER_VOLS[$name]=$v
     fi
     NEW_BUILDER=$name
 }

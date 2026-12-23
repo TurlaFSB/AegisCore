@@ -56,8 +56,8 @@ bash scripts/build-lab.sh --series <label>
 ## What the script does
 
 1. Checks the tree, the revision, the unchanged SHA-256 of `scripts/preflight.sh` and the Docker server platform.
-2. Creates builder A (new, `docker-container` driver). For each component it builds with the cache disabled (cold), then with the cache enabled and identical inputs (warm). It then removes builder A with `docker buildx rm --force`, which also removes the builder's own state.
-3. Creates builder B, with no state from A, and builds each component with the cache disabled (clean). It removes B afterwards. Removal counts as done only when the builder, its container and its recorded state volumes are absent from successful inventories. The script never deletes a volume by name pattern. If A cannot be shown to be gone, the run stops with status 3 and B is never created. Each attempt is appended to `cleanup.ndjson`.
+2. Creates builder A: a new BuildKit container from the pinned `BUILDKIT_IMAGE_REF`, with its own state volume, attached with the buildx `remote` driver. For each component it builds with the cache disabled (cold), then with the cache enabled and identical inputs (warm). It then removes builder A, its container and its state volume, each with a time limit.
+3. Creates builder B, with no state from A, and builds each component with the cache disabled (clean). It removes B afterwards. Removal counts as done only when the builder, its container and its recorded state volumes are absent from successful inventories. The script removes only the exact names it created and never deletes by pattern. If A cannot be shown to be gone, the run stops with status 3 and B is never created. Each attempt is appended to `cleanup.ndjson`.
 4. After each build, runs the packaged checks below against the loaded image.
 5. Hashes the inputs (both Dockerfiles, the script and `versions.env`) at entry and compares them before every build and at the end. A change stops the run with status 2.
 
@@ -100,13 +100,13 @@ The binder checks test packaging only. They do not test UE traffic.
 | Exit 4 | The upstream tag no longer points where `versions.env` says, or the file was edited. Do not change the pin to make it pass. Report the expected and actual values from the log. |
 | Exit 1 with a compile error and `Killed` | The build ran out of memory. Check the memory samples and the log before assigning a cause. If memory was the cause, keep `--jobs 2` or lower and do not raise the WSL limit without a measurement. |
 | Exit 5 | The self-test failed for another reason, usually the network. Markers count only when they appear as process output (`#<step> <seconds> PIN-...`), not in echoed commands or error summaries. Read the `selftest-*` logs. |
-| Exit 3 | A builder was not removed or its removal could not be verified. Read `cleanup.ndjson`, then run `docker buildx rm --force <name>` and list builders, containers and volumes to confirm. |
+| Exit 3 | A builder was not removed or its removal could not be verified. Read `cleanup.ndjson`, then run `docker buildx rm --force <name>`, `docker rm --force <name>-buildkit` and `docker volume rm <name>-state`, and list builders, containers and volumes to confirm. |
 
 ## Reproducibility limits
 
 - The base image is pinned by digest once resolved, but `apt-get` installs the current Ubuntu 24.04 archive versions, which are not pinned. The installed versions are recorded in `/opt/aegis-lab/packages.txt` and `build-info.txt` and in the check output. A later build can differ.
 - The pinned Open5GS tag declares four meson wraps. With `libtins-dev` installed, a native build on Ubuntu 24.04 fetched two of them from GitHub while configuring: `freeDiameter` (tag `r1.5.0`) and `prometheus-client-c` (the branch `open5gs`, so its commit can move). `libtins` and `usrsctp` were not fetched in that build. The commits actually used are recorded as `subproject.*` in `build-info.txt`. They are not enforced here. Compare them across attempts, and pin them in a later change if they move.
-- The BuildKit container image for the `docker-container` driver is pulled by Docker, not pinned here. Its reference and ID are recorded in `build.json`.
+- The BuildKit image is pinned in `versions.env`. The reference and ID of the running container are recorded in `build.json`.
 - The Docker image store (classic or containerd) changes how image IDs are reported. Both the inspected ID and the BuildKit-reported ID are recorded.
 - Timing and memory depend on the laptop's state at the time. Close heavy programs before a timed run, and report any that were open.
 - Evidence from the build-time commands in these Dockerfiles was checked natively on Ubuntu 24.04 outside Docker. The Docker builds themselves, the cache behaviour and the memory behaviour are measured only on the laptop.
