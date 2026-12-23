@@ -718,7 +718,7 @@ check_image() {
     local pk_lines pk_missing=() want_pk
     pk_lines=$(wc -l <"$dir/packages.out")
     for want_pk in libsctp1 iproute2; do
-        awk -v p="$want_pk" '$1 == p {f = 1} END {exit !f}' "$dir/packages.out" || pk_missing+=("$want_pk")
+        awk -v p="$want_pk" '$1 == p || $1 == p ":amd64" {f = 1} END {exit !f}' "$dir/packages.out" || pk_missing+=("$want_pk")
     done
     if ((pk_lines >= 20 && ${#pk_missing[@]} == 0)); then
         record_check packages_recorded true "at least 20 package rows including libsctp1 and iproute2" "$pk_lines rows"
