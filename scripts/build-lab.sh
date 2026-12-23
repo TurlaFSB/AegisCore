@@ -11,11 +11,18 @@
 # Exit status: 0 everything requested passed and cleanup succeeded
 #              1 a build or an acceptance check failed
 #              2 a precondition failed (usage, dirty tree, Docker unavailable,
-#                unresolved base image, preflight script changed)
+#                preflight script changed, inputs changed during the run)
 #              3 the work passed but cleanup failed or could not be verified
+#                (builder removal is never reported as done on an unverified
+#                inventory)
 #              4 the pinned source did not match versions.env during a real build
 #              5 the wrong-pin self-test did not fail for the expected cause
-#              6 the base image digest could not be resolved or verified
+#              6 the base image digest is unresolved, conflicts with the pinned value
+#                or could not be resolved or verified
+#
+# The script prints its final success line only after cleanup has been verified
+# and build.json has been written and validated. If evidence cannot be saved,
+# the run fails with status 1 even when every build and check passed.
 set -Eeuo pipefail
 
 PREFLIGHT_SHA256=77a7a48891e54fd8446c77fe2dca27dd7c1fa742b8fa1437a5018f0d656abcdd
@@ -89,8 +96,7 @@ done
 
 [[ $mode =~ ^(all|cold|warm|clean)$ ]] || die 2 "--mode must be all, cold, warm or clean"
 [[ $component =~ ^(all|open5gs|ueransim)$ ]] || die 2 "--component must be all, open5gs or ueransim"
-[[ $jobs =~ ^[0-9]+$ ]] || die 2 "--jobs must be an integer from 1 to 16"
-((jobs >= 1 && jobs <= 16)) || die 2 "--jobs must be an integer from 1 to 16"
+[[ $jobs =~ ^([1-9]|1[0-6])$ ]] || die 2 "--jobs must be a plain decimal integer from 1 to 16"
 [[ -z $series || $series =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die 2 "--series may use letters, digits, '.', '_' and '-' (64 characters at most)"
 [[ -z $expect_sha || $expect_sha =~ ^[0-9a-f]{40}$ ]] || die 2 "--expect-sha must be a full 40-character lowercase commit ID"
 ((do_resolve + do_selftest <= 1)) || die 2 "--resolve-bases and --self-test-pin-mismatch cannot be combined"
@@ -137,10 +143,13 @@ declare -A ALLOWED=([OPEN5GS_REPO_URL]=1 [OPEN5GS_TAG]=1 [OPEN5GS_TAG_OBJECT]=1 
 
 env_line_re='^([A-Z0-9_]+)=([A-Za-z0-9._:/@+-]*)$'
 
-# Parse KEY=VALUE data. The file is never sourced. Arguments: path, 0|1 (1 = only
-# the base-image keys are allowed).
+# Parse KEY=VALUE data into the associative array named by the third argument.
+# The file is never sourced. A key may appear only once. Arguments: path,
+# 0|1 (1 = only the base-image keys are allowed), array name.
 load_env() {
-    local path=$1 base_only=$2 line key value n=0
+    local path=$1 base_only=$2 line key n=0
+    local -n target=$3
+    local -A seen=()
     while IFS= read -r line || [[ -n $line ]]; do
         n=$((n + 1))
         [[ -z $line || $line == \#* ]] && continue
@@ -148,22 +157,33 @@ load_env() {
             die 2 "$path line $n is not a plain KEY=VALUE line"
         fi
         key=${BASH_REMATCH[1]}
-        value=${BASH_REMATCH[2]}
         [[ -n ${ALLOWED[$key]:-} ]] || die 2 "$path line $n: unknown key $key"
+        [[ -z ${seen[$key]:-} ]] || die 2 "$path line $n: $key is set more than once"
+        seen[$key]=1
         if ((base_only)) && [[ $key != BASE_IMAGE_NAME && $key != BASE_IMAGE_REF ]]; then
             die 2 "$path line $n: only BASE_IMAGE_NAME and BASE_IMAGE_REF are allowed in a bases file"
         fi
-        V[$key]=$value
+        # shellcheck disable=SC2034,SC2004  # target is a nameref to the caller's array
+        target[$key]=${BASH_REMATCH[2]}
     done <"$path"
 }
 
-load_env lab/versions.env 0
+load_env lab/versions.env 0 V
 versions_sha=$(hash_of lab/versions.env)
+versions_base_ref=${V[BASE_IMAGE_REF]:-}
 bases_origin=lab/versions.env
 bases_file_sha=
 if [[ -n $bases_file ]]; then
     [[ -f $bases_file && ! -L $bases_file ]] || die 2 "--bases-file must be a regular file"
-    load_env "$bases_file" 1
+    declare -A B=()
+    load_env "$bases_file" 1 B
+    [[ -n ${B[BASE_IMAGE_NAME]:-} && -n ${B[BASE_IMAGE_REF]:-} ]] || die 6 "$bases_file must set both BASE_IMAGE_NAME and BASE_IMAGE_REF"
+    [[ ${B[BASE_IMAGE_NAME]} == "${V[BASE_IMAGE_NAME]:-}" ]] || die 6 "$bases_file names ${B[BASE_IMAGE_NAME]}, but lab/versions.env names ${V[BASE_IMAGE_NAME]:-nothing}"
+    [[ ${B[BASE_IMAGE_REF]} =~ ^${B[BASE_IMAGE_NAME]%%:*}@sha256:[0-9a-f]{64}$ ]] || die 6 "BASE_IMAGE_REF in $bases_file must be ${B[BASE_IMAGE_NAME]%%:*}@sha256:<64 hex>"
+    if [[ $versions_base_ref != UNRESOLVED && $versions_base_ref != "${B[BASE_IMAGE_REF]}" ]]; then
+        die 6 "$bases_file conflicts with the digest committed in lab/versions.env"
+    fi
+    V[BASE_IMAGE_REF]=${B[BASE_IMAGE_REF]}
     bases_file_sha=$(hash_of "$bases_file")
     bases_origin="operator file sha256:$bases_file_sha"
 fi
@@ -176,6 +196,25 @@ done
 [[ -z ${V[UERANSIM_TAG_OBJECT]:-} || ${V[UERANSIM_TAG_OBJECT]} =~ ^[0-9a-f]{40}$ ]] || die 2 "UERANSIM_TAG_OBJECT must be empty or 40 hex characters"
 [[ ${V[TARGET_PLATFORM]} == linux/amd64 ]] || die 2 "only linux/amd64 is supported, not ${V[TARGET_PLATFORM]}"
 [[ ${V[BASE_IMAGE_NAME]} =~ ^[a-z0-9._/-]+:[A-Za-z0-9._-]+$ ]] || die 2 "BASE_IMAGE_NAME must look like name:tag"
+if [[ ${V[BASE_IMAGE_REF]} != UNRESOLVED ]]; then
+    [[ ${V[BASE_IMAGE_REF]} =~ ^${V[BASE_IMAGE_NAME]%%:*}@sha256:[0-9a-f]{64}$ ]] || die 6 "BASE_IMAGE_REF must be ${V[BASE_IMAGE_NAME]%%:*}@sha256:<64 hex>, not ${V[BASE_IMAGE_REF]}"
+fi
+
+# Hash every input once, at entry. Every build re-checks these before it starts,
+# so a recipe edited mid-run is refused instead of recorded under the wrong hash.
+entry_git_status=$git_status
+entry_h_do=$(hash_of lab/build/Dockerfile.open5gs)
+entry_h_du=$(hash_of lab/build/Dockerfile.ueransim)
+entry_h_script=$(hash_of scripts/build-lab.sh)
+
+inputs_unchanged() {
+    [[ $(git rev-parse HEAD) == "$git_sha" ]] || return 1
+    [[ $(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none) == "$entry_git_status" ]] || return 1
+    [[ $(hash_of lab/versions.env) == "$versions_sha" ]] || return 1
+    [[ $(hash_of lab/build/Dockerfile.open5gs) == "$entry_h_do" ]] || return 1
+    [[ $(hash_of lab/build/Dockerfile.ueransim) == "$entry_h_du" ]] || return 1
+    [[ $(hash_of scripts/build-lab.sh) == "$entry_h_script" ]] || return 1
+}
 
 # ---------------------------------------------------------------- evidence
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || die 2 "cannot read the start time"
@@ -184,6 +223,7 @@ nonce=$(cat /proc/sys/kernel/random/uuid) || die 2 "cannot allocate a unique att
 [[ $nonce =~ ^[0-9a-f-]{36}$ ]] || die 2 "invalid attempt nonce"
 attempt_id="build-$stamp-$nonce"
 short_id=${nonce%%-*}
+builder_suffix=$nonce
 series=${series:-$attempt_id}
 run_dir="runs/$attempt_id"
 [[ ! -L runs ]] || die 2 "runs must not redirect evidence through a symlink"
@@ -193,14 +233,20 @@ mkdir -m 700 "$run_dir" || die 2 "cannot create $run_dir"
 mkdir -m 700 "$run_dir/logs" "$run_dir/checks" "$run_dir/memory" || die 2 "cannot create evidence directories"
 rows_file="$run_dir/rows.ndjson"
 checks_file="$run_dir/checks.ndjson"
+cleanup_file="$run_dir/cleanup.ndjson"
 : >"$rows_file"
 : >"$checks_file"
+: >"$cleanup_file"
 
 stage=precondition
 failure_stage=
 owned_builders=()
+declare -A BUILDER_CTR=() BUILDER_VOLS=()
 NEW_BUILDER=
 cleanup_note=ok
+success_message=
+expected_rows=0
+expected_selftest_checks=0
 sampler_pid=
 host_info='{}'
 docker_server='unavailable'
@@ -220,15 +266,15 @@ write_build_json() {
         --arg u_url "${V[UERANSIM_REPO_URL]}" --arg u_tag "${V[UERANSIM_TAG]}" --arg u_obj "${V[UERANSIM_TAG_OBJECT]:-}" --arg u_commit "${V[UERANSIM_COMMIT]}" \
         --arg base_name "${V[BASE_IMAGE_NAME]}" --arg base_ref "${V[BASE_IMAGE_REF]}" --arg base_origin "$bases_origin" \
         --arg h_versions "$versions_sha" --arg h_bases "$bases_file_sha" \
-        --arg h_do "$(hash_of lab/build/Dockerfile.open5gs)" --arg h_du "$(hash_of lab/build/Dockerfile.ueransim)" \
-        --arg h_script "$(hash_of scripts/build-lab.sh)" --arg h_pre "$preflight_sha" \
+        --arg h_do "$entry_h_do" --arg h_du "$entry_h_du" \
+        --arg h_script "$entry_h_script" --arg h_pre "$preflight_sha" \
         --argjson host "$host_info" --arg docker_server "$docker_server" \
         --arg failure_stage "$failure_stage" --arg cleanup "$cleanup_note" --argjson status "$status" \
-        --slurpfile rows "$rows_file" --slurpfile checks "$checks_file" \
+        --slurpfile rows "$rows_file" --slurpfile checks "$checks_file" --slurpfile cleanups "$cleanup_file" \
         '{
           attempt_id: $attempt, series_id: $series, started_at: $started, finished_at: $finished,
           exit_status: $status, failure_stage: (if $failure_stage == "" then null else $failure_stage end),
-          cleanup: $cleanup,
+          cleanup: { note: $cleanup, attempts: $cleanups },
           repository: { sha: $sha, branch: $branch, tree: $tree },
           request: { mode: $mode, component: $component, jobs: $jobs,
                      resolve_bases: ($resolve == "1"), self_test_pin_mismatch: ($self_test == "1") },
@@ -258,20 +304,70 @@ stop_sampler() {
     fi
 }
 
+# Remove a builder this run created. Buildx removes the builder and its state;
+# nothing is deleted by name here. Removal counts as done only when successful
+# inventories of builders, containers and volumes show neither the exact builder
+# name nor the container and volumes recorded when it was created. A failed
+# inventory is not proof of absence.
 remove_builder() {
-    local b=$1 left
-    docker buildx rm --force "$b" >>"$run_dir/logs/cleanup.log" 2>&1 || true
-    if docker buildx inspect "$b" >/dev/null 2>&1; then
-        echo "builder $b still exists" >>"$run_dir/logs/cleanup.log"
-        return 1
+    local b=$1 phase=$2 log="$run_dir/logs/cleanup.log" ok=true problems=() listing n v
+    local ctr=${BUILDER_CTR[$b]:-buildx_buildkit_${b}0}
+    local -a vols=()
+    read -r -a vols <<<"${BUILDER_VOLS[$b]:-buildx_buildkit_${b}0_state}"
+    {
+        echo "== $phase: remove builder $b"
+        docker buildx rm --force "$b"
+        echo "buildx rm status $?"
+    } >>"$log" 2>&1 || true
+    if listing=$(docker buildx ls --format '{{.Name}}' 2>>"$log"); then
+        ! grep -Fxq -- "$b" <<<"$listing" || { ok=false; problems+=("builder still listed"); }
+    else
+        ok=false; problems+=("builder inventory failed")
     fi
-    left=$(docker volume ls -q --filter "name=buildx_buildkit_${b}" 2>>"$run_dir/logs/cleanup.log") || return 1
-    if [[ -n $left ]]; then
-        docker volume rm "$left" >>"$run_dir/logs/cleanup.log" 2>&1 || true
-        left=$(docker volume ls -q --filter "name=buildx_buildkit_${b}" 2>>"$run_dir/logs/cleanup.log") || return 1
-        [[ -z $left ]] || { echo "volume $left still exists" >>"$run_dir/logs/cleanup.log"; return 1; }
+    if listing=$(docker ps -a --format '{{.Names}}' 2>>"$log"); then
+        ! grep -Fxq -- "$ctr" <<<"$listing" || { ok=false; problems+=("container $ctr still present"); }
+    else
+        ok=false; problems+=("container inventory failed")
     fi
-    return 0
+    if listing=$(docker volume ls -q 2>>"$log"); then
+        for v in "${vols[@]}"; do
+            ! grep -Fxq -- "$v" <<<"$listing" || { ok=false; problems+=("volume $v still present"); }
+        done
+    else
+        ok=false; problems+=("volume inventory failed")
+    fi
+    n=${#problems[@]}
+    jq -nc --arg builder "$b" --arg phase "$phase" --arg ctr "$ctr" --arg vols "${vols[*]}" --argjson verified "$ok" --arg why "${problems[*]:-}" \
+        '{builder: $builder, phase: $phase, container: $ctr, volumes: $vols, verified_removed: $verified, problems: $why}' >>"$cleanup_file"
+    ((n == 0))
+}
+
+drop_builder() {
+    local keep=() b
+    for b in "${owned_builders[@]}"; do [[ $b == "$1" ]] || keep+=("$b"); done
+    owned_builders=("${keep[@]}")
+}
+
+# Evidence a successful run must have. Returns nonzero if any is missing.
+required_evidence_ok() {
+    local f="$run_dir/build.json"
+    if ((do_resolve)); then
+        [[ -s $run_dir/bases.env ]] && grep -Eqx 'BASE_IMAGE_REF=[a-z0-9._/-]+@sha256:[0-9a-f]{64}' "$run_dir/bases.env"
+    elif ((do_selftest)); then
+        jq -e --argjson n "$expected_selftest_checks" '(.checks | length) == $n and (.checks | all(.pass))' "$f" >/dev/null
+    else
+        jq -e --argjson n "$expected_rows" '
+            (.builds | length) == $n
+            and (.builds | all(.built == true and .checks_passed == true and .installed_files_sha256_of_listing != "unavailable"))
+            and (.checks | length > 0 and all(.pass))' "$f" >/dev/null
+    fi
+}
+
+validate_build_json() {
+    local status=$1
+    jq -e --arg a "$attempt_id" --argjson s "$status" '
+        type == "object" and .attempt_id == $a and .exit_status == $s
+        and (.builds | type == "array") and (.checks | type == "array")' "$run_dir/build.json" >/dev/null 2>>"$run_dir/build-json.err"
 }
 
 on_exit() {
@@ -281,8 +377,8 @@ on_exit() {
     stop_sampler
     local b
     for b in "${owned_builders[@]}"; do
-        if ! remove_builder "$b"; then
-            cleanup_note="builder $b was not fully removed; see logs/cleanup.log"
+        if ! remove_builder "$b" exit; then
+            cleanup_note="builder $b was not verified as removed; see logs/cleanup.log and cleanup.ndjson"
             echo "WARNING: $cleanup_note" >&2
             ((status == 0)) && status=3
         fi
@@ -290,7 +386,27 @@ on_exit() {
     if ((status != 0)) && [[ -z $failure_stage ]]; then
         failure_stage=$stage
     fi
-    write_build_json "$status" || echo "WARNING: build.json could not be written; see $run_dir/build-json.err" >&2
+    # Finalize the evidence. A run whose record is missing or incomplete has failed.
+    local saved=1
+    if write_build_json "$status" && validate_build_json "$status"; then
+        saved=0
+        if ((status == 0)) && ! required_evidence_ok; then
+            echo "ERROR: required evidence is missing or incomplete; see $run_dir/build.json" >&2
+            saved=1
+        fi
+    else
+        echo "ERROR: build.json could not be written or validated; see $run_dir/build-json.err" >&2
+    fi
+    if ((saved != 0)) && ((status == 0)); then
+        status=1
+        failure_stage=evidence_finalization
+        if ! { write_build_json "$status" && validate_build_json "$status"; }; then
+            printf 'exit_status=%s\nfailure_stage=%s\nreason=build.json could not be written or validated\n' "$status" "$failure_stage" >"$run_dir/EVIDENCE-INCOMPLETE.txt"
+        fi
+    fi
+    if ((status == 0)) && [[ -n $success_message ]]; then
+        echo "$success_message"
+    fi
     echo "Evidence: $run_dir (exit status $status)"
     exit "$status"
 }
@@ -352,14 +468,20 @@ if ((do_resolve)); then
     echo "Lines for lab/versions.env, also saved in $run_dir/bases.env:"
     echo "BASE_IMAGE_NAME=${V[BASE_IMAGE_NAME]}"
     echo "BASE_IMAGE_REF=$ref"
-    echo "Use them for a first build with: --bases-file $run_dir/bases.env"
+    if [[ $versions_base_ref == UNRESOLVED ]]; then
+        echo "lab/versions.env still says UNRESOLVED. Use them for a first build with: --bases-file $run_dir/bases.env"
+    elif [[ $versions_base_ref == "$ref" ]]; then
+        echo "This is the digest already committed in lab/versions.env."
+    else
+        echo "NOTE: this differs from the digest committed in lab/versions.env ($versions_base_ref). The tag may have moved. Nothing was changed."
+    fi
     stage="done"
     exit 0
 fi
 
 stage=base_image
 if [[ ${V[BASE_IMAGE_REF]} == UNRESOLVED ]]; then
-    die 6 "BASE_IMAGE_REF is UNRESOLVED in lab/versions.env. Run: bash scripts/build-lab.sh --resolve-bases, then pass --bases-file."
+    die 6 "BASE_IMAGE_REF is UNRESOLVED in lab/versions.env. Run: bash scripts/build-lab.sh --resolve-bases, then pass --bases-file, or commit the digest."
 fi
 [[ ${V[BASE_IMAGE_REF]} =~ ^[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || die 6 "BASE_IMAGE_REF must be name@sha256:<64 hex>, not ${V[BASE_IMAGE_REF]}"
 base_ref=${V[BASE_IMAGE_REF]}
@@ -368,25 +490,27 @@ base_ref=${V[BASE_IMAGE_REF]}
 # Create and start a builder owned by this run; its name is left in NEW_BUILDER.
 # This must not run in a command substitution, or the ownership record is lost.
 new_builder() {
-    local letter=$1 name="aegis-lab-$1-$short_id"
-    docker buildx inspect "$name" >/dev/null 2>&1 && die 1 "builder $name already exists"
+    local letter=$1 name="aegis-lab-$1-$builder_suffix" c v
+    if docker buildx inspect "$name" >/dev/null 2>&1; then die 1 "builder $name already exists"; fi
     stage=create_builder_$letter
     docker buildx create --name "$name" --driver docker-container >"$run_dir/logs/builder-$letter-create.log" 2>&1 \
         || die 1 "cannot create builder $name; see $run_dir/logs/builder-$letter-create.log"
     owned_builders+=("$name")
     docker buildx inspect --bootstrap "$name" >"$run_dir/logs/builder-$letter-bootstrap.log" 2>&1 \
         || die 1 "cannot start builder $name; see $run_dir/logs/builder-$letter-bootstrap.log"
+    # Record the container and state volumes that now belong to this builder, by
+    # exact name, so cleanup can prove those resources are gone.
+    c=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -Ex "buildx_buildkit_${name}[0-9]+" | head -n 1 || true)
+    if [[ -n $c ]]; then
+        BUILDER_CTR[$name]=$c
+        v=$(docker inspect --format '{{range .Mounts}}{{if .Name}}{{.Name}} {{end}}{{end}}' "$c" 2>/dev/null || true)
+        [[ -z $v ]] || BUILDER_VOLS[$name]=$v
+    fi
     NEW_BUILDER=$name
 }
 
-drop_builder() {
-    local keep=() b
-    for b in "${owned_builders[@]}"; do [[ $b == "$1" ]] || keep+=("$b"); done
-    owned_builders=("${keep[@]}")
-}
-
 builder_container() {
-    docker ps --filter "name=buildx_buildkit_$1" --format '{{.Names}}' 2>/dev/null | head -n 1
+    printf '%s' "${BUILDER_CTR[$1]:-}"
 }
 
 builder_image_note() {
@@ -487,6 +611,68 @@ run_check() {
     record_check "$name" "$ok" "status $want_status, stdout ${out_fmt//\\n/\\\\n}, stderr $err_rule" "${why:-as expected}"
 }
 
+# Container-side scripts. Each fails loudly: a failed ldd, find or sha256sum
+# makes the script exit nonzero and print a marker, and the host re-checks the
+# output, so no pipeline can hide a failed producer.
+# shellcheck disable=SC2016  # the body is run by the container's shell, not expanded here
+LDD_BODY='rc=0; n=0
+for f in "$@"; do
+    n=$((n + 1))
+    echo "== $f"
+    if [ ! -f "$f" ]; then echo "LDD-FAILED $f (not a regular file)"; rc=1; continue; fi
+    if out=$(ldd "$f" 2>&1); then printf "%s\n" "$out"; else echo "LDD-FAILED $f"; printf "%s\n" "$out"; rc=1; fi
+done
+echo "LDD-COUNT $n"
+exit $rc'
+# shellcheck disable=SC2016
+MANIFEST_BODY='cd "$1" || exit 2
+find . -type f >/tmp/aegis-list.raw || exit 3
+sort /tmp/aegis-list.raw >/tmp/aegis-list || exit 3
+[ -s /tmp/aegis-list ] || exit 4
+while IFS= read -r f; do sha256sum "$f" || exit 5; done </tmp/aegis-list
+exit 0'
+
+# Validate a linkage report: no failed or unresolved library and at least N executables.
+validate_linkage() {
+    local file=$1 min=$2 count bad
+    bad=$(grep -cE 'LDD-FAILED|not found' "$file" || true)
+    count=$(awk '$1 == "LDD-COUNT" {print $2}' "$file")
+    if [[ $bad == 0 && ${count:-0} -ge $min ]]; then
+        record_check linkage_resolved true "no failed or unresolved library, at least $min executables" "${count} executables, none unresolved"
+    else
+        record_check linkage_resolved false "no failed or unresolved library, at least $min executables" "${count:-0} executables, $bad problem line(s)"
+    fi
+}
+
+# Validate a file manifest: every line is "<64 hex>  ./path", the required paths
+# are present, and the listing is not empty.
+validate_manifest() {
+    local file=$1 lines malformed missing=() req
+    shift
+    lines=$(wc -l <"$file")
+    malformed=$(grep -cvE '^[0-9a-f]{64}  \./.+$' "$file" || true)
+    for req in "$@"; do
+        awk -v p="$req" '$2 == p {found = 1} END {exit !found}' "$file" || missing+=("$req")
+    done
+    if ((lines > 0 && malformed == 0 && ${#missing[@]} == 0)); then
+        record_check file_manifest true "non-empty manifest of well-formed rows with all required paths" "$lines files"
+        return 0
+    fi
+    record_check file_manifest false "non-empty manifest of well-formed rows with all required paths" "$lines rows, $malformed malformed, missing: ${missing[*]:-none}"
+    return 1
+}
+
+# Validate build-info.txt: each required key is present and non-empty.
+validate_build_info() {
+    local file=$1 k v ok
+    shift
+    for k in "$@"; do
+        v=$(awk -F= -v k="$k" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$file")
+        ok=true; [[ -n $v ]] || ok=false
+        record_check "build_info_$k" "$ok" "a non-empty value" "${v:-missing}"
+    done
+}
+
 check_image() {
     local comp=$1 tag=$2 dir="$run_dir/checks/$cur_row" labels info want_commit want_obj want_tag b
     mkdir -p "$dir"
@@ -519,20 +705,43 @@ check_image() {
         [[ $got == "$want_obj" ]] || ok=false
         record_check build_info_tag_object "$ok" "$want_obj" "${got:-missing}"
     fi
+    ok=true; got=$(awk -F= '$1 == "base_ref" {print $2}' "$info")
+    [[ $got == "$base_ref" ]] || ok=false
+    record_check build_info_base_ref "$ok" "$base_ref" "${got:-missing}"
     run_check packages "$tag" 0 - any -- /bin/cat /opt/aegis-lab/packages.txt
+    local pk_lines pk_missing=() want_pk
+    pk_lines=$(wc -l <"$dir/packages.out")
+    for want_pk in libsctp1 iproute2; do
+        awk -v p="$want_pk" '$1 == p {f = 1} END {exit !f}' "$dir/packages.out" || pk_missing+=("$want_pk")
+    done
+    if ((pk_lines >= 20 && ${#pk_missing[@]} == 0)); then
+        record_check packages_recorded true "at least 20 package rows including libsctp1 and iproute2" "$pk_lines rows"
+    else
+        record_check packages_recorded false "at least 20 package rows including libsctp1 and iproute2" "$pk_lines rows, missing: ${pk_missing[*]:-none}"
+    fi
 
     if [[ $comp == open5gs ]]; then
         for b in nrfd scpd amfd smfd upfd ausfd udmd udrd pcfd; do
             run_check "version_open5gs-$b" "$tag" 0 "Open5GS ${V[OPEN5GS_TAG]}\n\n" empty -- "/opt/open5gs/bin/open5gs-$b" -v
         done
-        run_check linkage "$tag" 0 - any -- /bin/sh -c 'for f in /opt/open5gs/bin/*; do ldd "$f"; done'
-        run_check file_hashes "$tag" 0 - any -- /bin/sh -c 'cd /opt/open5gs && find . -type f -exec sha256sum {} + | sort -k2'
+        validate_build_info "$info" tag gcc meson ninja cmake
+        run_check linkage "$tag" 0 - empty -- /bin/sh -c "set -- /opt/open5gs/bin/*; $LDD_BODY" sh
+        validate_linkage "$dir/linkage.out" 9
+        run_check file_hashes "$tag" 0 - empty -- /bin/sh -c "$MANIFEST_BODY" sh /opt/open5gs
+        local -a req=()
+        for b in nrfd scpd amfd smfd upfd ausfd udmd udrd pcfd; do req+=("./bin/open5gs-$b"); done
+        if validate_manifest "$dir/file_hashes.out" "${req[@]}"; then cp "$dir/file_hashes.out" "$dir/files.sha256"; fi
     else
         for b in nr-gnb nr-ue nr-cli; do
             run_check "version_$b" "$tag" 1 "${V[UERANSIM_TAG]}\n" empty -- "/opt/ueransim/bin/$b" --version
         done
-        run_check linkage "$tag" 0 - any -- /bin/sh -c 'for f in /opt/ueransim/bin/nr-gnb /opt/ueransim/bin/nr-ue /opt/ueransim/bin/nr-cli /opt/ueransim/lib/libdevbnd.so /opt/ueransim/libexec/aegis-bind-probe; do ldd "$f"; done'
-        run_check file_hashes "$tag" 0 - any -- /bin/sh -c 'cd /opt/ueransim && find . -type f -exec sha256sum {} + | sort -k2'
+        validate_build_info "$info" tag gcc gxx cmake make
+        run_check linkage "$tag" 0 - empty -- /bin/sh -c "$LDD_BODY" sh /opt/ueransim/bin/nr-gnb /opt/ueransim/bin/nr-ue /opt/ueransim/bin/nr-cli /opt/ueransim/lib/libdevbnd.so /opt/ueransim/libexec/aegis-bind-probe
+        validate_linkage "$dir/linkage.out" 5
+        run_check file_hashes "$tag" 0 - empty -- /bin/sh -c "$MANIFEST_BODY" sh /opt/ueransim
+        if validate_manifest "$dir/file_hashes.out" ./bin/nr-gnb ./bin/nr-ue ./bin/nr-cli ./bin/nr-binder ./lib/libdevbnd.so ./libexec/aegis-bind-probe ./libexec/nr-binder.upstream; then
+            cp "$dir/file_hashes.out" "$dir/files.sha256"
+        fi
         local probe=/opt/ueransim/libexec/aegis-bind-probe
         run_check binder_unwrapped "$tag" 0 '0.0.0.0\n' empty -- "$probe"
         run_check binder_wrapped "$tag" 0 '127.0.0.1\n' empty -- /opt/ueransim/bin/nr-binder 127.0.0.1 "$probe"
@@ -544,17 +753,31 @@ check_image() {
         run_check binder_upstream_wrong_directory_control "$tag" 0 '0.0.0.0\n' 'contains:libdevbnd.so' \
             --workdir /tmp -- /opt/ueransim/libexec/nr-binder.upstream 127.0.0.1 "$probe"
     fi
-
-    # The linkage output must not contain an unresolved library.
-    if grep -q 'not found' "$dir/linkage.out"; then
-        record_check linkage_resolved false "no 'not found' lines" "$(grep -c 'not found' "$dir/linkage.out") unresolved"
-    else
-        record_check linkage_resolved true "no 'not found' lines" "none"
-    fi
-    cp "$dir/file_hashes.out" "$dir/files.sha256"
 }
 
 # ------------------------------------------------------------- one build
+# Records printed by the build's own processes. BuildKit's plain progress prints
+# process output as "#<step> <seconds> <text>". The same words also appear in the
+# echoed Dockerfile instruction, in source excerpts (">>>" lines) and in the final
+# error summary, so only lines in the process-output shape count as records.
+child_records() {
+    sed -nE 's/^#[0-9]+[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]+(PIN-(OK|MISMATCH) .*)$/\2/p' "$1"
+}
+
+# True when BuildKit reported that a step's process exited with status 42, the
+# status the pin verification uses. The line must end with that report, which
+# command text cannot supply.
+log_has_child_exit_42() {
+    grep -qE '^(#[0-9]+ )?ERROR: .*did not complete successfully: exit code: 42$' "$1"
+}
+
+require_inputs_unchanged() {
+    if ! inputs_unchanged; then
+        failure_stage="inputs_changed:$1"
+        die 2 "the repository or a build input changed during the run (before $1); rerun from a stable checkout"
+    fi
+}
+
 build_args() {
     local comp=$1 ucomp=${1^^}
     printf '%s\n' \
@@ -571,6 +794,7 @@ build_one() {
     local comp=$1 bmode=$2 builder=$3
     cur_row="$comp-$bmode"
     row_checks_failed=0
+    require_inputs_unchanged "$cur_row"
     local tag="aegis-lab/$comp:$bmode-$short_id" log="$run_dir/logs/$cur_row.log" iid_file="$run_dir/$cur_row.iid"
     local -a args=() cache=()
     mapfile -t args < <(build_args "$comp")
@@ -600,9 +824,11 @@ build_one() {
 
     if ((rc != 0)); then
         local exit_code
-        if grep -q 'PIN-MISMATCH' "$log"; then
+        local recs
+        recs=$(child_records "$log")
+        if grep -q '^PIN-MISMATCH ' <<<"$recs" && log_has_child_exit_42 "$log"; then
             echo "  The pinned source did not match versions.env:" >&2
-            grep 'PIN-MISMATCH' "$log" | sort -u >&2
+            grep '^PIN-MISMATCH ' <<<"$recs" | sort -u >&2
             failure_stage="pin_verification:$cur_row"
             exit_code=4
         else
@@ -671,29 +897,36 @@ selftest_one() {
     cur_row="selftest-$comp"
     stage="selftest:$comp"
     echo "== pin self-test: $comp =="
+    require_inputs_unchanged "$cur_row"
     local ctl="$run_dir/logs/$cur_row-control.log" neg="$run_dir/logs/$cur_row-wrong-pin.log" rc_ctl=0 rc_neg=0
     docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
         --target source --progress=plain --no-cache "${args[@]}" lab/build >"$ctl" 2>&1 || rc_ctl=$?
     docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
         --target source --progress=plain --no-cache "${bad[@]}" lab/build >"$neg" 2>&1 || rc_neg=$?
 
-    local ok=true got
-    got="status $rc_ctl"
-    grep -qE "PIN-OK component=$comp .*commit=$real( |$)" "$ctl" || got="$got, no PIN-OK line"
-    [[ $rc_ctl == 0 && $got == "status 0" ]] || ok=false
-    record_check "selftest_${comp}_control_passes" "$ok" "status 0 and a PIN-OK line for $real" "$got"
+    # Control: the build succeeds and the child printed exactly one PIN-OK record for
+    # this component and commit, and no mismatch record.
+    local ok=true got recs
+    recs=$(child_records "$ctl")
+    got="status $rc_ctl, $(wc -l <<<"$recs" | tr -d ' ') record(s)"
+    [[ $rc_ctl == 0 ]] || ok=false
+    grep -qxE "PIN-OK component=$comp tag=[^ ]+ tag_type=[^ ]+ tag_object=[0-9a-f]{40} commit=$real" <<<"$recs" || { ok=false; got="$got, no PIN-OK record for $real"; }
+    if grep -q '^PIN-MISMATCH ' <<<"$recs"; then ok=false; got="$got, a mismatch record was printed"; fi
+    record_check "selftest_${comp}_control_passes" "$ok" "status 0 and one PIN-OK record for $real" "$got"
 
+    # Negative: the build fails, BuildKit reports the step's exit status 42, and the
+    # only record is the commit mismatch with the wrong expected value and the real
+    # actual value. A step that failed for another reason has no such record.
     ok=true
-    got="status $rc_neg"
+    recs=$(child_records "$neg")
+    got="status $rc_neg, records: ${recs//$'\n'/ | }"
     ((rc_neg != 0)) || ok=false
-    grep -q 'exit code: 42' "$neg" || { ok=false; got="$got, no 'exit code: 42'"; }
-    grep -q "PIN-MISMATCH component=$comp field=commit expected=$wrong actual=$real" "$neg" || { ok=false; got="$got, no commit-mismatch line with actual=$real"; }
-    if grep -v 'field=commit' < <(grep 'PIN-MISMATCH' "$neg" || true) >/dev/null; then ok=false; got="$got, an unexpected field also mismatched"; fi
-    if grep -q 'PIN-OK' "$neg"; then ok=false; got="$got, PIN-OK was printed"; fi
-    record_check "selftest_${comp}_wrong_pin_rejected" "$ok" "exit 42 and a commit mismatch (expected $wrong, actual $real)" "$got"
+    log_has_child_exit_42 "$neg" || { ok=false; got="$got, no child exit status 42 report"; }
+    [[ $recs == "PIN-MISMATCH component=$comp field=commit expected=$wrong actual=$real" ]] || { ok=false; got="$got, not exactly the expected commit-mismatch record"; }
+    record_check "selftest_${comp}_wrong_pin_rejected" "$ok" "failure with child exit 42 and exactly the record: PIN-MISMATCH component=$comp field=commit expected=$wrong actual=$real" "$got"
     if [[ $ok == false ]]; then
         failure_stage="selftest:$comp"
-        echo "  Last lines of $neg:" >&2
+        echo "  Child records seen: ${recs:-none}. Last lines of $neg:" >&2
         tail -n 15 "$neg" >&2
     fi
 }
@@ -709,6 +942,7 @@ echo "Attempt $attempt_id (series $series), revision $git_sha, tree $tree_state.
 echo "Base image: $base_ref (from $bases_origin)."
 
 if ((do_selftest)); then
+    expected_selftest_checks=$((2 * ${#comps[@]}))
     new_builder S
     builder_s=$NEW_BUILDER
     for c in "${comps[@]}"; do
@@ -717,8 +951,9 @@ if ((do_selftest)); then
     if ((row_checks_failed > 0)); then
         die 5 "the wrong-pin self-test did not fail for the expected cause; see $run_dir/logs"
     fi
-    echo "Self-test passed: a wrong expected commit is rejected, and the control passes."
+    require_inputs_unchanged "end of self-test"
     stage="done"
+    success_message="Self-test passed: a wrong expected commit is rejected, and the control passes."
     exit 0
 fi
 
@@ -730,6 +965,8 @@ case $mode in
     clean) do_clean=1 ;;
 esac
 
+expected_rows=$(( ${#comps[@]} * (do_cold + do_warm + do_clean) ))
+
 if ((do_cold)); then
     new_builder A
     builder_a=$NEW_BUILDER
@@ -737,11 +974,16 @@ if ((do_cold)); then
         build_one "$c" cold "$builder_a"
         if ((do_warm)); then build_one "$c" warm "$builder_a"; fi
     done
+    # Builder B must not start until A is verified gone. If A cannot be verified,
+    # stop here with the cleanup status.
     stage=remove_builder_A
-    if remove_builder "$builder_a"; then
+    if remove_builder "$builder_a" phase-A; then
         drop_builder "$builder_a"
     else
-        cleanup_note="builder $builder_a was not fully removed; see logs/cleanup.log"
+        cleanup_note="builder $builder_a was not verified as removed; B was not started; see logs/cleanup.log"
+        failure_stage=remove_builder_A
+        echo "ERROR: $cleanup_note" >&2
+        exit 3
     fi
 fi
 if ((do_clean)); then
@@ -752,14 +994,21 @@ if ((do_clean)); then
     done
 fi
 
-# Compare installed files across the rows of each component. Report only.
+# Compare installed files across the rows of each component. Every requested row
+# must have a validated manifest; the comparison itself is a report.
 stage=compare
+for c in "${comps[@]}"; do
+    for m in cold warm clean; do
+        case $m in cold) ((do_cold)) || continue ;; warm) ((do_warm)) || continue ;; clean) ((do_clean)) || continue ;; esac
+        [[ -s "$run_dir/checks/$c-$m/files.sha256" ]] || { failure_stage="compare:$c-$m"; die 1 "no validated file manifest for $c-$m"; }
+    done
+done
 for c in "${comps[@]}"; do
     ref=
     for m in cold warm clean; do
         f="$run_dir/checks/$c-$m/files.sha256"
         [[ -s $f ]] || continue
-        if [[ -z $ref ]]; then
+        if [[ -z ${ref:-} ]]; then
             ref=$f
             ref_mode=$m
         elif cmp -s "$ref" "$f"; then
@@ -770,5 +1019,6 @@ for c in "${comps[@]}"; do
     done
 done
 
+require_inputs_unchanged "end of run"
 stage="done"
-echo "All requested builds and checks passed."
+success_message="All requested builds and checks passed."

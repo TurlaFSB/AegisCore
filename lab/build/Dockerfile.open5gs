@@ -33,7 +33,9 @@ RUN set -eu; \
     actual_tag_object=$(git rev-parse "$tag_ref"); \
     actual_tag_type=$(git cat-file -t "$tag_ref"); \
     actual_head=$(git rev-parse HEAD); \
-    dirty=$(git status --porcelain --untracked-files=all | wc -l); \
+    changes=$(git status --porcelain --untracked-files=all) || { echo "Source inspection failed: git status returned an error" >&2; exit 1; }; \
+    dirty=0; \
+    if [ -n "$changes" ]; then dirty=$(printf '%s\n' "$changes" | wc -l); fi; \
     rc=0; \
     if [ "$actual_commit" != "$OPEN5GS_COMMIT" ]; then \
         echo "PIN-MISMATCH component=open5gs field=commit expected=$OPEN5GS_COMMIT actual=$actual_commit" >&2; rc=42; \
@@ -68,12 +70,13 @@ RUN apt-get update \
         libcurl4-gnutls-dev libnghttp2-dev libtins-dev libtalloc-dev \
  && rm -rf /var/lib/apt/lists/*
 
-# meson fetches four subprojects from GitHub while configuring (see
-# subprojects/*.wrap in the pinned tag). Three are pinned to tags and one,
-# prometheus-client-c, to a branch, so their commits can move. The resolved
-# commits are recorded below and by scripts/build-lab.sh. The cmake subproject
-# installs its library below lib/x86_64-linux-gnu whatever --libdir says, so the
-# runtime stage registers both directories with the dynamic loader.
+# The pinned tag declares four meson wraps (subprojects/*.wrap). While configuring,
+# meson fetches from GitHub those it needs: in a native build on Ubuntu 24.04 with
+# libtins-dev installed these were freeDiameter (tag r1.5.0) and prometheus-client-c
+# (branch open5gs, so its commit can move). The commits actually used are recorded
+# below and by scripts/build-lab.sh. The cmake subproject installs its library below
+# lib/x86_64-linux-gnu whatever --libdir says, so the runtime stage registers both
+# directories with the dynamic loader.
 WORKDIR /src/open5gs
 RUN set -eu; \
     meson setup build --prefix=/opt/open5gs --libdir=lib --buildtype=release; \

@@ -33,7 +33,9 @@ RUN set -eu; \
     actual_tag_object=$(git rev-parse "$tag_ref"); \
     actual_tag_type=$(git cat-file -t "$tag_ref"); \
     actual_head=$(git rev-parse HEAD); \
-    dirty=$(git status --porcelain --untracked-files=all | wc -l); \
+    changes=$(git status --porcelain --untracked-files=all) || { echo "Source inspection failed: git status returned an error" >&2; exit 1; }; \
+    dirty=0; \
+    if [ -n "$changes" ]; then dirty=$(printf '%s\n' "$changes" | wc -l); fi; \
     rc=0; \
     if [ "$actual_commit" != "$UERANSIM_COMMIT" ]; then \
         echo "PIN-MISMATCH component=ueransim field=commit expected=$UERANSIM_COMMIT actual=$actual_commit" >&2; rc=42; \
