@@ -85,6 +85,8 @@ The binder checks test packaging only. They do not test UE traffic.
 - **Step counts.** `cached_steps` and `executed_steps` count BuildKit step lines in the log, including internal steps. A warm build that shows few cached steps is a finding to report, not to fix by editing the log.
 - **Memory.** Each row has the minimum available memory, the largest swap use since the first sample and the largest BuildKit container reading. A run too short to take a sample shows `unavailable`.
 
+Docker calls have time limits: 15 minutes for each self-test build and 2 hours for each image build. A call that reaches its limit fails the run.
+
 ## Evidence
 
 `runs/<attempt>/` is gitignored and holds `build.json`, `cleanup.ndjson`, `logs/` (one plain-progress log per build), `checks/<component>-<mode>/` (stdout, stderr, status and expected bytes per check), `memory/` and `rows.ndjson`. Do not publish raw logs without reading them first. They contain your WSL kernel string, Docker version and builder names, but the script records no credentials.

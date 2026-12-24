@@ -27,6 +27,7 @@ set -Eeuo pipefail
 
 PREFLIGHT_SHA256=77a7a48891e54fd8446c77fe2dca27dd7c1fa742b8fa1437a5018f0d656abcdd
 SAMPLE_SECONDS=5
+BUILD_TIMEOUT=7200   # seconds allowed for one image build
 
 usage() {
     cat <<'USAGE'
@@ -210,8 +211,11 @@ entry_h_du=$(hash_of lab/build/Dockerfile.ueransim)
 entry_h_script=$(hash_of scripts/build-lab.sh)
 
 inputs_unchanged() {
-    [[ $(git rev-parse HEAD) == "$git_sha" ]] || return 1
-    [[ $(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none) == "$entry_git_status" ]] || return 1
+    local head tree
+    head=$(git rev-parse HEAD) || return 1
+    [[ $head == "$git_sha" ]] || return 1
+    tree=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none) || return 1
+    [[ $tree == "$entry_git_status" ]] || return 1
     [[ $(hash_of lab/versions.env) == "$versions_sha" ]] || return 1
     [[ $(hash_of lab/build/Dockerfile.open5gs) == "$entry_h_do" ]] || return 1
     [[ $(hash_of lab/build/Dockerfile.ueransim) == "$entry_h_du" ]] || return 1
@@ -358,7 +362,8 @@ remove_builder() {
     fi
     n=${#problems[@]}
     jq -nc --arg builder "$b" --arg phase "$phase" --arg ctr "$ctr" --arg vols "${vols[*]}" --argjson verified "$ok" --arg why "${problems[*]:-}" \
-        '{builder: $builder, phase: $phase, container: $ctr, volumes: $vols, verified_removed: $verified, problems: $why}' >>"$cleanup_file"
+        '{builder: $builder, phase: $phase, container: $ctr, volumes: $vols, verified_removed: $verified, problems: $why}' >>"$cleanup_file" \
+        || { echo "ERROR: cannot record the cleanup of $b in $cleanup_file" >&2; return 1; }
     ((n == 0))
 }
 
@@ -435,17 +440,17 @@ trap 'exit 130' INT TERM
 
 # -------------------------------------------------------------- docker
 stage=docker
-docker info >/dev/null 2>&1 || die 2 "the Docker daemon is not reachable"
-docker buildx version >/dev/null 2>&1 || die 2 "docker buildx is not available"
-server_os=$(docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || die 2 "cannot read the Docker server platform"
+timeout 60 docker info >/dev/null 2>&1 || die 2 "the Docker daemon is not reachable"
+timeout 60 docker buildx version >/dev/null 2>&1 || die 2 "docker buildx is not available"
+server_os=$(timeout 60 docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || die 2 "cannot read the Docker server platform"
 [[ $server_os == linux/x86_64 || $server_os == linux/amd64 ]] || die 2 "the Docker server is $server_os, not linux/amd64"
-docker_server=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unavailable)
+docker_server=$(timeout 60 docker version --format '{{.Server.Version}}' 2>/dev/null || echo unavailable)
 host_info=$(jq -n \
-    --arg docker_client "$(docker version --format '{{.Client.Version}}' 2>/dev/null || echo unavailable)" \
-    --arg buildx "$(docker buildx version 2>/dev/null | head -n 1 || echo unavailable)" \
-    --arg os "$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || echo unavailable)" \
-    --arg store "$(docker info --format '{{.Driver}}' 2>/dev/null || echo unavailable)" \
-    --arg mem "$(docker info --format '{{.MemTotal}}' 2>/dev/null || echo unavailable)" \
+    --arg docker_client "$(timeout 60 docker version --format '{{.Client.Version}}' 2>/dev/null || echo unavailable)" \
+    --arg buildx "$(timeout 60 docker buildx version 2>/dev/null | head -n 1 || echo unavailable)" \
+    --arg os "$(timeout 60 docker info --format '{{.OperatingSystem}}' 2>/dev/null || echo unavailable)" \
+    --arg store "$(timeout 60 docker info --format '{{.Driver}}' 2>/dev/null || echo unavailable)" \
+    --arg mem "$(timeout 60 docker info --format '{{.MemTotal}}' 2>/dev/null || echo unavailable)" \
     --arg kernel "$(uname -r)" \
     --arg wsl_mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo unavailable)" \
     --arg wsl_swap "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo unavailable)" \
@@ -474,8 +479,8 @@ if ((do_resolve)); then
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { failure_stage=resolve_bases; die 6 "unexpected digest format: $digest"; }
     ref="$repo_name@$digest"
     # Verify the digest names a linux/amd64 image: fetch it and inspect it.
-    docker pull --platform linux/amd64 "$ref" >"$run_dir/logs/resolve-pull.log" 2>&1 || { failure_stage=resolve_bases; die 6 "could not pull $ref; see $run_dir/logs/resolve-pull.log"; }
-    got=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null) || { failure_stage=resolve_bases; die 6 "cannot inspect $ref"; }
+    timeout --kill-after=10 600 docker pull --platform linux/amd64 "$ref" >"$run_dir/logs/resolve-pull.log" 2>&1 || { failure_stage=resolve_bases; die 6 "could not pull $ref; see $run_dir/logs/resolve-pull.log"; }
+    got=$(timeout 60 docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null) || { failure_stage=resolve_bases; die 6 "cannot inspect $ref"; }
     [[ $got == linux/amd64 ]] || { failure_stage=resolve_bases; die 6 "$ref is $got, not linux/amd64"; }
     {
         echo "# Resolved by scripts/build-lab.sh --resolve-bases in $attempt_id."
@@ -555,6 +560,11 @@ new_builder() {
     elif ((boot_rc != 0)); then
         die 1 "cannot start builder $name; see $run_dir/logs/builder-$letter-bootstrap.log"
     fi
+    local report="$run_dir/logs/builder-$letter-bootstrap.log"
+    if grep -qE '^(Error|ERROR):' "$report" || ! grep -qE '^Status:[[:space:]]+running[[:space:]]*$' "$report" \
+        || ! grep -qE '^[[:space:]]*Platforms:.*linux/amd64([^/0-9]|$)' "$report"; then
+        die 1 "builder $name did not report a running linux/amd64 worker; see $report"
+    fi
     NEW_BUILDER=$name
 }
 
@@ -566,7 +576,7 @@ builder_image_note() {
     local c
     c=$(builder_container "$1")
     [[ -n $c ]] || { echo unavailable; return; }
-    docker inspect --format '{{.Config.Image}} {{.Image}}' "$c" 2>/dev/null || echo unavailable
+    timeout 60 docker inspect --format '{{.Config.Image}} {{.Image}}' "$c" 2>/dev/null || echo unavailable
 }
 
 # ---------------------------------------------------------- memory samples
@@ -730,7 +740,7 @@ check_image() {
     want_obj=${V[${ucomp}_TAG_OBJECT]:-}
     want_tag=${V[${ucomp}_TAG]}
 
-    labels=$(docker image inspect --format '{{json .Config.Labels}}' "$tag") || labels='{}'
+    labels=$(timeout 60 docker image inspect --format '{{json .Config.Labels}}' "$tag") || labels='{}'
     printf '%s\n' "$labels" >"$dir/labels.json"
     local ok=true got
     got=$(jq -r '."org.opencontainers.image.revision" // "missing"' <<<"$labels")
@@ -856,7 +866,7 @@ build_one() {
     start_sampler "$run_dir/memory/$cur_row.samples" "$container"
     cp /proc/meminfo "$run_dir/memory/$cur_row.meminfo-before" 2>/dev/null || true
     t0=$(date +%s.%N)
-    docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" \
+    timeout --kill-after=30 "$BUILD_TIMEOUT" docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" \
         --file "lab/build/Dockerfile.$comp" --target runtime --progress=plain \
         "${cache[@]}" "${args[@]}" --iidfile "$iid_file" --load --tag "$tag" lab/build >"$log" 2>&1 || rc=$?
     t1=$(date +%s.%N)
@@ -894,9 +904,9 @@ build_one() {
     fi
 
     local image_id iid size
-    image_id=$(docker image inspect --format '{{.Id}}' "$tag") || { failure_stage="inspect:$cur_row"; die 1 "cannot inspect $tag"; }
+    image_id=$(timeout 60 docker image inspect --format '{{.Id}}' "$tag") || { failure_stage="inspect:$cur_row"; die 1 "cannot inspect $tag"; }
     iid=$(cat "$iid_file" 2>/dev/null || echo unavailable)
-    size=$(docker image inspect --format '{{.Size}}' "$tag" 2>/dev/null || echo unavailable)
+    size=$(timeout 60 docker image inspect --format '{{.Size}}' "$tag" 2>/dev/null || echo unavailable)
     echo "  built $tag: image ID $image_id, ${elapsed}s, $cached cached and $executed executed steps"
 
     stage="checks:$cur_row"
@@ -948,9 +958,10 @@ selftest_one() {
     echo "== pin self-test: $comp =="
     require_inputs_unchanged "$cur_row"
     local ctl="$run_dir/logs/$cur_row-control.log" neg="$run_dir/logs/$cur_row-wrong-pin.log" rc_ctl=0 rc_neg=0
-    docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
+    timeout --kill-after=30 900 docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
         --target source --progress=plain --no-cache "${args[@]}" lab/build >"$ctl" 2>&1 || rc_ctl=$?
-    docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
+    require_inputs_unchanged "$cur_row"
+    timeout --kill-after=30 900 docker buildx build --builder "$builder" --platform "${V[TARGET_PLATFORM]}" --file "lab/build/Dockerfile.$comp" \
         --target source --progress=plain --no-cache "${bad[@]}" lab/build >"$neg" 2>&1 || rc_neg=$?
 
     # Control: the build succeeds and the child printed exactly one PIN-OK record for
@@ -959,9 +970,11 @@ selftest_one() {
     recs=$(child_records "$ctl")
     got="status $rc_ctl, $(wc -l <<<"$recs" | tr -d ' ') record(s)"
     [[ $rc_ctl == 0 ]] || ok=false
-    grep -qxE "PIN-OK component=$comp tag=[^ ]+ tag_type=[^ ]+ tag_object=[0-9a-f]{40} commit=$real" <<<"$recs" || { ok=false; got="$got, no PIN-OK record for $real"; }
-    if grep -q '^PIN-MISMATCH ' <<<"$recs"; then ok=false; got="$got, a mismatch record was printed"; fi
-    record_check "selftest_${comp}_control_passes" "$ok" "status 0 and one PIN-OK record for $real" "$got"
+    local obj=${V[${ucomp}_TAG_OBJECT]:-} type=tag
+    if [[ -z $obj ]]; then obj=$real type=commit; fi
+    local want="PIN-OK component=$comp tag=${V[${ucomp}_TAG]} tag_type=$type tag_object=$obj commit=$real"
+    [[ $recs == "$want" ]] || { ok=false; got="$got, records: ${recs//$'\n'/ | }"; }
+    record_check "selftest_${comp}_control_passes" "$ok" "status 0 and exactly the record: $want" "$got"
 
     # Negative: the build fails, BuildKit reports the step's exit status 42, and the
     # only record is the commit mismatch with the wrong expected value and the real
@@ -970,7 +983,11 @@ selftest_one() {
     recs=$(child_records "$neg")
     got="status $rc_neg, records: ${recs//$'\n'/ | }"
     ((rc_neg != 0)) || ok=false
-    log_has_child_exit_42 "$neg" || { ok=false; got="$got, no child exit status 42 report"; }
+    local step
+    step=$(sed -nE 's/^#([0-9]+)[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]+PIN-MISMATCH .*$/\1/p' "$neg")
+    if ! [[ $step =~ ^[0-9]+$ ]] || ! grep -qE "^#$step ERROR: .*did not complete successfully: exit code: 42\$" "$neg"; then
+        ok=false; got="$got, no exit status 42 report from the step that printed the mismatch"
+    fi
     [[ $recs == "PIN-MISMATCH component=$comp field=commit expected=$wrong actual=$real" ]] || { ok=false; got="$got, not exactly the expected commit-mismatch record"; }
     record_check "selftest_${comp}_wrong_pin_rejected" "$ok" "failure with child exit 42 and exactly the record: PIN-MISMATCH component=$comp field=commit expected=$wrong actual=$real" "$got"
     if [[ $ok == false ]]; then
