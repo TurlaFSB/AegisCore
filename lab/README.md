@@ -57,7 +57,7 @@ bash scripts/build-lab.sh --series <label>
 
 1. Checks the tree, the revision, the unchanged SHA-256 of `scripts/preflight.sh` and the Docker server platform.
 2. Creates builder A: a new BuildKit container from the pinned `BUILDKIT_IMAGE_REF`, with its own state volume, attached with the buildx `remote` driver. For each component it builds with the cache disabled (cold), then with the cache enabled and identical inputs (warm). It then removes builder A, its container and its state volume, each with a time limit.
-3. Creates builder B, with no state from A, and builds each component with the cache disabled (clean). It removes B afterwards. Removal counts as done only when the builder, its container and its recorded state volumes are absent from successful inventories. The script removes only the exact names it created and never deletes by pattern. If A cannot be shown to be gone, the run stops with status 3 and B is never created. Each attempt is appended to `cleanup.ndjson`.
+3. Creates builder B, with no state from A, and builds each component with the cache disabled (clean). It removes B afterwards. Removal counts as done only when the builder, its container and its recorded state volumes are absent from successful inventories. A container or volume is removed only if it carries this attempt's label, and nothing is deleted by pattern. A creation that fails or times out is recorded as unresolved, not as removed. If A cannot be shown to be gone, the run stops with status 3 and B is never created. Each attempt is appended to `cleanup.ndjson`.
 4. After each build, runs the packaged checks below against the loaded image.
 5. Hashes the inputs (both Dockerfiles, the script and `versions.env`) at entry and compares them before every build and at the end. A change stops the run with status 2.
 
@@ -100,7 +100,7 @@ The binder checks test packaging only. They do not test UE traffic.
 | Exit 4 | The upstream tag no longer points where `versions.env` says, or the file was edited. Do not change the pin to make it pass. Report the expected and actual values from the log. |
 | Exit 1 with a compile error and `Killed` | The build ran out of memory. Check the memory samples and the log before assigning a cause. If memory was the cause, keep `--jobs 2` or lower and do not raise the WSL limit without a measurement. |
 | Exit 5 | The self-test failed for another reason, usually the network. Markers count only when they appear as process output (`#<step> <seconds> PIN-...`), not in echoed commands or error summaries. Read the `selftest-*` logs. |
-| Exit 3 | A builder was not removed or its removal could not be verified. Read `cleanup.ndjson`, then run `docker buildx rm --force <name>`, `docker rm --force <name>-buildkit` and `docker volume rm <name>-state`, and list builders, containers and volumes to confirm. |
+| Exit 3 | A builder was not removed or its removal could not be verified. Read `cleanup.ndjson`. The attempt label is the UUID at the end of the builder name. Remove a container or volume only if `docker inspect` shows that value under the `aegis.attempt` label. If a creation outcome is unknown, check again after Docker has settled, because the request may still complete. |
 
 ## Reproducibility limits
 

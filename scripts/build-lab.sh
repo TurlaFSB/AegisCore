@@ -243,7 +243,7 @@ cleanup_file="$run_dir/cleanup.ndjson"
 stage=precondition
 failure_stage=
 owned_builders=()
-declare -A BUILDER_CTR=() BUILDER_VOLS=()
+declare -A BUILDER_CTR=() BUILDER_VOLS=() BUILDER_MADE=() BUILDER_PENDING=()
 NEW_BUILDER=
 cleanup_note=ok
 success_message=
@@ -306,25 +306,37 @@ stop_sampler() {
     fi
 }
 
-# Remove a builder this run created. With the remote driver buildx only forgets
-# the builder, so its BuildKit container and state volume are removed here, by
-# the exact names this run gave them. Removal counts as done only when successful
-# inventories of builders, containers and volumes show none of those names. A
-# failed or timed-out inventory is not proof of absence.
+# Remove what this run can show it created. A container or volume is removed only
+# if it carries this attempt's label, and a builder only if this run's own create
+# call succeeded. A matching name is never enough. Removal counts as done only
+# when no creation is unresolved and successful inventories of builders,
+# containers and volumes show none of the names. A failed or timed-out inventory
+# is not proof of absence.
 remove_builder() {
-    local b=$1 phase=$2 log="$run_dir/logs/cleanup.log" ok=true problems=() listing n v
+    local b=$1 phase=$2 log="$run_dir/logs/cleanup.log" ok=true problems=() listing n v owner
     local ctr=${BUILDER_CTR[$b]:-$b-buildkit}
     local -a vols=()
     read -r -a vols <<<"${BUILDER_VOLS[$b]:-$b-state}"
+    if [[ -n ${BUILDER_PENDING[$b]:-} ]]; then
+        ok=false; problems+=("outcome of ${BUILDER_PENDING[$b]} is unknown, it may still complete")
+    fi
     {
         echo "== $phase: remove builder $b"
-        timeout --kill-after=5 60 docker buildx rm --force "$b"
-        echo "buildx rm status $?"
-        timeout --kill-after=5 60 docker rm --force --volumes "$ctr"
-        echo "container rm status $?"
+        if [[ -n ${BUILDER_MADE[$b]:-} ]]; then
+            timeout --kill-after=5 60 docker buildx rm --force "$b"
+            echo "buildx rm status $?"
+        fi
+        owner=$(timeout --kill-after=5 60 docker container inspect --format '{{index .Config.Labels "aegis.attempt"}}' "$ctr")
+        if [[ $owner == "$builder_suffix" ]]; then
+            timeout --kill-after=5 60 docker rm --force --volumes "$ctr"
+            echo "container rm status $?"
+        fi
         for v in "${vols[@]}"; do
-            timeout --kill-after=5 60 docker volume rm "$v"
-            echo "volume rm status $?"
+            owner=$(timeout --kill-after=5 60 docker volume inspect --format '{{index .Labels "aegis.attempt"}}' "$v")
+            if [[ $owner == "$builder_suffix" ]]; then
+                timeout --kill-after=5 60 docker volume rm "$v"
+                echo "volume rm status $?"
+            fi
         done
     } >>"$log" 2>&1 || true
     if listing=$(timeout 60 docker buildx ls --format '{{.Name}}' 2>>"$log"); then
@@ -511,17 +523,31 @@ new_builder() {
     listing=$(timeout 60 docker volume ls -q) || die 1 "cannot list volumes"
     ! grep -Fxq -- "$vol" <<<"$listing" || die 1 "volume $vol already exists"
     timeout --kill-after=10 600 docker pull "$image" >"$log" 2>&1 || die 1 "cannot pull $image; see $log"
-    # Claim the names before creating anything, so a partial start is cleaned up.
+    # Track the names before creating anything. Each creation stays pending until
+    # its command succeeds, so a failure, timeout or interrupt leaves the outcome
+    # recorded as unknown: the daemon may still finish the request.
     owned_builders+=("$name")
     BUILDER_CTR[$name]=$ctr
     BUILDER_VOLS[$name]=$vol
-    timeout --kill-after=10 60 docker volume create "$vol" >>"$log" 2>&1 || die 1 "cannot create volume $vol; see $log"
+    BUILDER_PENDING[$name]="docker volume create"
+    timeout --kill-after=10 60 docker volume create --label "aegis.attempt=$builder_suffix" "$vol" >>"$log" 2>&1 \
+        || die 1 "cannot create volume $vol; see $log"
+    unset 'BUILDER_PENDING[$name]'
+    # volume create succeeds for an existing name, so check whose volume this is.
+    local owner
+    owner=$(timeout 60 docker volume inspect --format '{{index .Labels "aegis.attempt"}}' "$vol") || die 1 "cannot inspect volume $vol"
+    [[ $owner == "$builder_suffix" ]] || die 1 "volume $vol was not created by this attempt"
     # BuildKit is started directly and attached with the remote driver. On the
     # project laptop the docker-container driver stalled while creating it.
+    BUILDER_PENDING[$name]="docker run"
     timeout --kill-after=10 120 docker run --detach --privileged --pull never --name "$ctr" \
-        --volume "$vol:/var/lib/buildkit" "$image" >>"$log" 2>&1 || die 1 "cannot start container $ctr; see $log"
+        --label "aegis.attempt=$builder_suffix" --volume "$vol:/var/lib/buildkit" "$image" >>"$log" 2>&1 \
+        || die 1 "cannot start container $ctr; see $log"
+    BUILDER_PENDING[$name]="docker buildx create"
     timeout --kill-after=10 60 docker buildx create --name "$name" --driver remote "docker-container://$ctr" >>"$log" 2>&1 \
         || die 1 "cannot create builder $name; see $log"
+    BUILDER_MADE[$name]=1
+    unset 'BUILDER_PENDING[$name]'
     local boot_rc=0
     timeout --kill-after=10 300 docker buildx inspect --bootstrap "$name" >"$run_dir/logs/builder-$letter-bootstrap.log" 2>&1 || boot_rc=$?
     if ((boot_rc == 124 || boot_rc == 137)); then
