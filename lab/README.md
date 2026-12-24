@@ -85,7 +85,7 @@ The binder checks test packaging only. They do not test UE traffic.
 - **Step counts.** `cached_steps` and `executed_steps` count BuildKit step lines in the log, including internal steps. A warm build that shows few cached steps is a finding to report, not to fix by editing the log.
 - **Memory.** Each row has the minimum available memory, the largest swap use since the first sample and the largest BuildKit container reading. A run too short to take a sample shows `unavailable`.
 
-Docker calls have time limits: 15 minutes for each self-test build and 2 hours for each image build. A call that reaches its limit fails the run.
+Docker calls have time limits: 15 minutes for each self-test build and 2 hours for each image build. A build or a required check that reaches its limit fails the run; optional measurements are recorded as unavailable.
 
 ## Evidence
 

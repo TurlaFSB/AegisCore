@@ -247,7 +247,7 @@ cleanup_file="$run_dir/cleanup.ndjson"
 stage=precondition
 failure_stage=
 owned_builders=()
-declare -A BUILDER_CTR=() BUILDER_VOLS=() BUILDER_MADE=() BUILDER_PENDING=()
+declare -A BUILDER_CTR=() BUILDER_VOLS=() BUILDER_MADE=() BUILDER_PENDING=() BUILDER_CID=()
 NEW_BUILDER=
 cleanup_note=ok
 success_message=
@@ -317,7 +317,7 @@ stop_sampler() {
 # containers and volumes show none of the names. A failed or timed-out inventory
 # is not proof of absence.
 remove_builder() {
-    local b=$1 phase=$2 log="$run_dir/logs/cleanup.log" ok=true problems=() listing n v owner
+    local b=$1 phase=$2 log="$run_dir/logs/cleanup.log" ok=true problems=() listing n v owner info
     local ctr=${BUILDER_CTR[$b]:-$b-buildkit}
     local -a vols=()
     read -r -a vols <<<"${BUILDER_VOLS[$b]:-$b-state}"
@@ -330,30 +330,36 @@ remove_builder() {
             timeout --kill-after=5 60 docker buildx rm --force "$b"
             echo "buildx rm status $?"
         fi
-        owner=$(timeout --kill-after=5 60 docker container inspect --format '{{index .Config.Labels "aegis.attempt"}}' "$ctr")
-        if [[ $owner == "$builder_suffix" ]]; then
-            timeout --kill-after=5 60 docker rm --force --volumes "$ctr"
+        # Act only on a lookup that succeeded. Remove the container by the ID that
+        # was checked, so another container taking the name is never the target.
+        if info=$(timeout --kill-after=5 60 docker container inspect --format '{{.Id}} {{index .Config.Labels "aegis.attempt"}}' "${BUILDER_CID[$b]:-$ctr}") \
+            && [[ ${info#* } == "$builder_suffix" ]]; then
+            timeout --kill-after=5 60 docker rm --force --volumes "${info%% *}"
             echo "container rm status $?"
+        else
+            echo "container not removed: no successful lookup with this attempt's label"
         fi
         for v in "${vols[@]}"; do
-            owner=$(timeout --kill-after=5 60 docker volume inspect --format '{{index .Labels "aegis.attempt"}}' "$v")
-            if [[ $owner == "$builder_suffix" ]]; then
+            if owner=$(timeout --kill-after=5 60 docker volume inspect --format '{{index .Labels "aegis.attempt"}}' "$v") \
+                && [[ $owner == "$builder_suffix" ]]; then
                 timeout --kill-after=5 60 docker volume rm "$v"
                 echo "volume rm status $?"
+            else
+                echo "volume $v not removed: no successful lookup with this attempt's label"
             fi
         done
     } >>"$log" 2>&1 || true
-    if listing=$(timeout 60 docker buildx ls --format '{{.Name}}' 2>>"$log"); then
+    if listing=$(timeout --kill-after=5 60 docker buildx ls --format '{{.Name}}' 2>>"$log"); then
         ! grep -Fxq -- "$b" <<<"$listing" || { ok=false; problems+=("builder still listed"); }
     else
         ok=false; problems+=("builder inventory failed")
     fi
-    if listing=$(timeout 60 docker ps -a --format '{{.Names}}' 2>>"$log"); then
+    if listing=$(timeout --kill-after=5 60 docker ps -a --format '{{.Names}}' 2>>"$log"); then
         ! grep -Fxq -- "$ctr" <<<"$listing" || { ok=false; problems+=("container $ctr still present"); }
     else
         ok=false; problems+=("container inventory failed")
     fi
-    if listing=$(timeout 60 docker volume ls -q 2>>"$log"); then
+    if listing=$(timeout --kill-after=5 60 docker volume ls -q 2>>"$log"); then
         for v in "${vols[@]}"; do
             ! grep -Fxq -- "$v" <<<"$listing" || { ok=false; problems+=("volume $v still present"); }
         done
@@ -440,17 +446,17 @@ trap 'exit 130' INT TERM
 
 # -------------------------------------------------------------- docker
 stage=docker
-timeout 60 docker info >/dev/null 2>&1 || die 2 "the Docker daemon is not reachable"
-timeout 60 docker buildx version >/dev/null 2>&1 || die 2 "docker buildx is not available"
-server_os=$(timeout 60 docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || die 2 "cannot read the Docker server platform"
+timeout --kill-after=5 60 docker info >/dev/null 2>&1 || die 2 "the Docker daemon is not reachable"
+timeout --kill-after=5 60 docker buildx version >/dev/null 2>&1 || die 2 "docker buildx is not available"
+server_os=$(timeout --kill-after=5 60 docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || die 2 "cannot read the Docker server platform"
 [[ $server_os == linux/x86_64 || $server_os == linux/amd64 ]] || die 2 "the Docker server is $server_os, not linux/amd64"
-docker_server=$(timeout 60 docker version --format '{{.Server.Version}}' 2>/dev/null || echo unavailable)
+docker_server=$(timeout --kill-after=5 60 docker version --format '{{.Server.Version}}' 2>/dev/null || echo unavailable)
 host_info=$(jq -n \
-    --arg docker_client "$(timeout 60 docker version --format '{{.Client.Version}}' 2>/dev/null || echo unavailable)" \
-    --arg buildx "$(timeout 60 docker buildx version 2>/dev/null | head -n 1 || echo unavailable)" \
-    --arg os "$(timeout 60 docker info --format '{{.OperatingSystem}}' 2>/dev/null || echo unavailable)" \
-    --arg store "$(timeout 60 docker info --format '{{.Driver}}' 2>/dev/null || echo unavailable)" \
-    --arg mem "$(timeout 60 docker info --format '{{.MemTotal}}' 2>/dev/null || echo unavailable)" \
+    --arg docker_client "$(timeout --kill-after=5 60 docker version --format '{{.Client.Version}}' 2>/dev/null || echo unavailable)" \
+    --arg buildx "$(timeout --kill-after=5 60 docker buildx version 2>/dev/null | head -n 1 || echo unavailable)" \
+    --arg os "$(timeout --kill-after=5 60 docker info --format '{{.OperatingSystem}}' 2>/dev/null || echo unavailable)" \
+    --arg store "$(timeout --kill-after=5 60 docker info --format '{{.Driver}}' 2>/dev/null || echo unavailable)" \
+    --arg mem "$(timeout --kill-after=5 60 docker info --format '{{.MemTotal}}' 2>/dev/null || echo unavailable)" \
     --arg kernel "$(uname -r)" \
     --arg wsl_mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo unavailable)" \
     --arg wsl_swap "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo unavailable)" \
@@ -461,7 +467,7 @@ host_info=$(jq -n \
 # Print the digest of the linux/amd64 manifest behind NAME:TAG.
 resolve_amd64_digest() {
     local name=$1 raw
-    raw=$(timeout 120 docker buildx imagetools inspect --raw "$name") || return 1
+    raw=$(timeout --kill-after=5 120 docker buildx imagetools inspect --raw "$name") || return 1
     jq -r '
         [ .manifests[]?
           | select(.platform.os == "linux" and .platform.architecture == "amd64"
@@ -480,7 +486,7 @@ if ((do_resolve)); then
     ref="$repo_name@$digest"
     # Verify the digest names a linux/amd64 image: fetch it and inspect it.
     timeout --kill-after=10 600 docker pull --platform linux/amd64 "$ref" >"$run_dir/logs/resolve-pull.log" 2>&1 || { failure_stage=resolve_bases; die 6 "could not pull $ref; see $run_dir/logs/resolve-pull.log"; }
-    got=$(timeout 60 docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null) || { failure_stage=resolve_bases; die 6 "cannot inspect $ref"; }
+    got=$(timeout --kill-after=5 60 docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null) || { failure_stage=resolve_bases; die 6 "cannot inspect $ref"; }
     [[ $got == linux/amd64 ]] || { failure_stage=resolve_bases; die 6 "$ref is $got, not linux/amd64"; }
     {
         echo "# Resolved by scripts/build-lab.sh --resolve-bases in $attempt_id."
@@ -521,11 +527,11 @@ new_builder() {
     stage=create_builder_$letter
     # None of the three names may exist already, or cleanup could remove
     # something this run did not create.
-    listing=$(timeout 60 docker buildx ls --format '{{.Name}}') || die 1 "cannot list builders"
+    listing=$(timeout --kill-after=5 60 docker buildx ls --format '{{.Name}}') || die 1 "cannot list builders"
     ! grep -Fxq -- "$name" <<<"$listing" || die 1 "builder $name already exists"
-    listing=$(timeout 60 docker ps -a --format '{{.Names}}') || die 1 "cannot list containers"
+    listing=$(timeout --kill-after=5 60 docker ps -a --format '{{.Names}}') || die 1 "cannot list containers"
     ! grep -Fxq -- "$ctr" <<<"$listing" || die 1 "container $ctr already exists"
-    listing=$(timeout 60 docker volume ls -q) || die 1 "cannot list volumes"
+    listing=$(timeout --kill-after=5 60 docker volume ls -q) || die 1 "cannot list volumes"
     ! grep -Fxq -- "$vol" <<<"$listing" || die 1 "volume $vol already exists"
     timeout --kill-after=10 600 docker pull "$image" >"$log" 2>&1 || die 1 "cannot pull $image; see $log"
     # Track the names before creating anything. Each creation stays pending until
@@ -540,14 +546,17 @@ new_builder() {
     unset 'BUILDER_PENDING[$name]'
     # volume create succeeds for an existing name, so check whose volume this is.
     local owner
-    owner=$(timeout 60 docker volume inspect --format '{{index .Labels "aegis.attempt"}}' "$vol") || die 1 "cannot inspect volume $vol"
+    owner=$(timeout --kill-after=5 60 docker volume inspect --format '{{index .Labels "aegis.attempt"}}' "$vol") || die 1 "cannot inspect volume $vol"
     [[ $owner == "$builder_suffix" ]] || die 1 "volume $vol was not created by this attempt"
     # BuildKit is started directly and attached with the remote driver. On the
     # project laptop the docker-container driver stalled while creating it.
     BUILDER_PENDING[$name]="docker run"
-    timeout --kill-after=10 120 docker run --detach --privileged --pull never --name "$ctr" \
-        --label "aegis.attempt=$builder_suffix" --volume "$vol:/var/lib/buildkit" "$image" >>"$log" 2>&1 \
+    local cid
+    cid=$(timeout --kill-after=10 120 docker run --detach --privileged --pull never --name "$ctr" \
+        --label "aegis.attempt=$builder_suffix" --volume "$vol:/var/lib/buildkit" "$image" 2>>"$log") \
         || die 1 "cannot start container $ctr; see $log"
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 1 "docker run did not return a container ID for $ctr"
+    BUILDER_CID[$name]=$cid
     BUILDER_PENDING[$name]="docker buildx create"
     timeout --kill-after=10 60 docker buildx create --name "$name" --driver remote "docker-container://$ctr" >>"$log" 2>&1 \
         || die 1 "cannot create builder $name; see $log"
@@ -576,7 +585,7 @@ builder_image_note() {
     local c
     c=$(builder_container "$1")
     [[ -n $c ]] || { echo unavailable; return; }
-    timeout 60 docker inspect --format '{{.Config.Image}} {{.Image}}' "$c" 2>/dev/null || echo unavailable
+    timeout --kill-after=5 60 docker inspect --format '{{.Config.Image}} {{.Image}}' "$c" 2>/dev/null || echo unavailable
 }
 
 # ---------------------------------------------------------- memory samples
@@ -590,7 +599,7 @@ start_sampler() {
             swap=$(awk '/^SwapFree:/ {print $2}' /proc/meminfo 2>/dev/null)
             bk=unavailable
             if [[ -n $container ]]; then
-                bk=$(timeout 8 docker stats --no-stream --format '{{.MemUsage}}' "$container" 2>/dev/null | awk '{print $1}')
+                bk=$(timeout --kill-after=5 8 docker stats --no-stream --format '{{.MemUsage}}' "$container" 2>/dev/null | awk '{print $1}')
                 [[ -n $bk ]] || bk=unavailable
             fi
             echo "$(date +%s) ${avail:-unavailable} ${swap:-unavailable} $bk"
@@ -654,7 +663,7 @@ run_check() {
     shift
     local dir="$run_dir/checks/$cur_row" st=0 ok=true why=
     mkdir -p "$dir"
-    timeout 120 docker run --rm --network none --pull never "${opts[@]}" --entrypoint "$entry" "$tag" "$@" >"$dir/$name.out" 2>"$dir/$name.err" || st=$?
+    timeout --kill-after=5 120 docker run --rm --network none --pull never "${opts[@]}" --entrypoint "$entry" "$tag" "$@" >"$dir/$name.out" 2>"$dir/$name.err" || st=$?
     printf '%s\n' "$st" >"$dir/$name.status"
     [[ $st == "$want_status" ]] || { ok=false; why="status $st"; }
     if [[ $out_fmt != - ]]; then
@@ -740,7 +749,7 @@ check_image() {
     want_obj=${V[${ucomp}_TAG_OBJECT]:-}
     want_tag=${V[${ucomp}_TAG]}
 
-    labels=$(timeout 60 docker image inspect --format '{{json .Config.Labels}}' "$tag") || labels='{}'
+    labels=$(timeout --kill-after=5 60 docker image inspect --format '{{json .Config.Labels}}' "$tag") || labels='{}'
     printf '%s\n' "$labels" >"$dir/labels.json"
     local ok=true got
     got=$(jq -r '."org.opencontainers.image.revision" // "missing"' <<<"$labels")
@@ -904,9 +913,9 @@ build_one() {
     fi
 
     local image_id iid size
-    image_id=$(timeout 60 docker image inspect --format '{{.Id}}' "$tag") || { failure_stage="inspect:$cur_row"; die 1 "cannot inspect $tag"; }
+    image_id=$(timeout --kill-after=5 60 docker image inspect --format '{{.Id}}' "$tag") || { failure_stage="inspect:$cur_row"; die 1 "cannot inspect $tag"; }
     iid=$(cat "$iid_file" 2>/dev/null || echo unavailable)
-    size=$(timeout 60 docker image inspect --format '{{.Size}}' "$tag" 2>/dev/null || echo unavailable)
+    size=$(timeout --kill-after=5 60 docker image inspect --format '{{.Size}}' "$tag" 2>/dev/null || echo unavailable)
     echo "  built $tag: image ID $image_id, ${elapsed}s, $cached cached and $executed executed steps"
 
     stage="checks:$cur_row"
@@ -982,7 +991,9 @@ selftest_one() {
     ok=true
     recs=$(child_records "$neg")
     got="status $rc_neg, records: ${recs//$'\n'/ | }"
-    ((rc_neg != 0)) || ok=false
+    # 1 is the client's ordinary status for a failed build (seen on the laptop).
+    # A timeout or a killed client is a failed self-test even if the text matches.
+    ((rc_neg == 1)) || ok=false
     local step
     step=$(sed -nE 's/^#([0-9]+)[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]+PIN-MISMATCH .*$/\1/p' "$neg")
     if ! [[ $step =~ ^[0-9]+$ ]] || ! grep -qE "^#$step ERROR: .*did not complete successfully: exit code: 42\$" "$neg"; then
