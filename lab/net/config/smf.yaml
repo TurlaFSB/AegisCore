@@ -1,0 +1,27 @@
+global:
+  max:
+    ue: 16
+smf:
+  sbi:
+    server:
+      - address: 10.100.0.4
+        port: 7777
+    client:
+      scp:
+        - uri: http://10.100.0.3:7777
+  pfcp:
+    server:
+      - address: 10.100.3.4
+    client:
+      upf:
+        - address: 10.100.3.7
+  gtpu:
+    server:
+      - address: 10.100.3.4
+  session:
+    - subnet: 10.45.0.0/16
+      gateway: 10.45.0.1
+      dnn: internet
+  dns:
+    - 10.100.5.10
+  mtu: 1400

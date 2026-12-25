@@ -1,0 +1,15 @@
+global:
+  max:
+    ue: 16
+nssf:
+  sbi:
+    server:
+      - address: 10.100.0.14
+        port: 7777
+    client:
+      scp:
+        - uri: http://10.100.0.3:7777
+      nsi:
+        - uri: http://10.100.0.2:7777
+          s_nssai:
+            sst: 1

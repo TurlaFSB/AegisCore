@@ -1,0 +1,11 @@
+global:
+  max:
+    ue: 16
+scp:
+  sbi:
+    server:
+      - address: 10.100.0.3
+        port: 7777
+    client:
+      nrf:
+        - uri: http://10.100.0.2:7777

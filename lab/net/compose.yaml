@@ -1,0 +1,179 @@
+name: aegis-net
+
+x-nf: &nf
+  image: ${OPEN5GS_IMAGE}
+  pull_policy: never
+  labels: {aegis.lab: net}
+
+services:
+  mongo:
+    image: mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c
+    pull_policy: never
+    networks: {sbi: {ipv4_address: 10.100.0.30}}
+    tmpfs: [/data/db, /data/configdb]
+    volumes: ['./add-subscriber.js:/add-subscriber.js:ro']
+    healthcheck:
+      test: [CMD, mongosh, --quiet, --eval, 'db.runCommand({ping: 1})']
+      interval: 3s
+      timeout: 10s
+      retries: 30
+  nrf:
+    <<: *nf
+    command: [open5gs-nrfd, -c, /etc/aegis/nrf.yaml]
+    volumes: ['./config/nrf.yaml:/etc/aegis/nrf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.2}
+  scp:
+    <<: *nf
+    command: [open5gs-scpd, -c, /etc/aegis/scp.yaml]
+    volumes: ['./config/scp.yaml:/etc/aegis/scp.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.3}
+  ausf:
+    <<: *nf
+    command: [open5gs-ausfd, -c, /etc/aegis/ausf.yaml]
+    volumes: ['./config/ausf.yaml:/etc/aegis/ausf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.11}
+  udm:
+    <<: *nf
+    command: [open5gs-udmd, -c, /etc/aegis/udm.yaml]
+    volumes: ['./config/udm.yaml:/etc/aegis/udm.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.12}
+  udr:
+    <<: *nf
+    command: [open5gs-udrd, -c, /etc/aegis/udr.yaml]
+    volumes: ['./config/udr.yaml:/etc/aegis/udr.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.20}
+  pcf:
+    <<: *nf
+    command: [open5gs-pcfd, -c, /etc/aegis/pcf.yaml]
+    volumes: ['./config/pcf.yaml:/etc/aegis/pcf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.13}
+  nssf:
+    <<: *nf
+    command: [open5gs-nssfd, -c, /etc/aegis/nssf.yaml]
+    volumes: ['./config/nssf.yaml:/etc/aegis/nssf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.14}
+  bsf:
+    <<: *nf
+    command: [open5gs-bsfd, -c, /etc/aegis/bsf.yaml]
+    volumes: ['./config/bsf.yaml:/etc/aegis/bsf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.15}
+  amf:
+    <<: *nf
+    command: [open5gs-amfd, -c, /etc/aegis/amf.yaml]
+    volumes: ['./config/amf.yaml:/etc/aegis/amf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.5}
+      n2: {ipv4_address: 10.100.1.5}
+  smf:
+    <<: *nf
+    command: [open5gs-smfd, -c, /etc/aegis/smf.yaml]
+    volumes: ['./config/smf.yaml:/etc/aegis/smf.yaml:ro']
+    networks:
+      sbi: {ipv4_address: 10.100.0.4}
+      n4: {ipv4_address: 10.100.3.4}
+  upf:
+    <<: *nf
+    command: [/bin/sh, -ec, 'ip tuntap add name ogstun mode tun; ip addr add 10.45.0.1/16 dev ogstun; ip link set ogstun up; exec open5gs-upfd -c /etc/aegis/upf.yaml']
+    volumes: ['./config/upf.yaml:/etc/aegis/upf.yaml:ro']
+    networks:
+      n4: {ipv4_address: 10.100.3.7}
+      n3: {ipv4_address: 10.100.2.7}
+      n6: {ipv4_address: 10.100.5.7}
+    cap_add: [NET_ADMIN]
+    devices: ['/dev/net/tun:/dev/net/tun']
+    sysctls: {net.ipv4.ip_forward: '1'}
+  gnb:
+    image: ${UERANSIM_IMAGE}
+    pull_policy: never
+    labels: {aegis.lab: net}
+    command: [nr-gnb, -c, /etc/aegis/gnb.yaml]
+    volumes: ['./config/gnb.yaml:/etc/aegis/gnb.yaml:ro']
+    networks:
+      n2: {ipv4_address: 10.100.1.2}
+      n3: {ipv4_address: 10.100.2.2}
+      radio: {ipv4_address: 10.100.4.2}
+  ue:
+    image: ${UERANSIM_IMAGE}
+    pull_policy: never
+    labels: {aegis.lab: net}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /etc/iproute2
+        [ -f /etc/iproute2/rt_tables ] || cp /usr/share/iproute2/rt_tables /etc/iproute2/rt_tables || printf '255 local\n254 main\n253 default\n' > /etc/iproute2/rt_tables
+        exec nr-ue -c /etc/aegis/ue.yaml
+    volumes: ['./config/ue.yaml:/etc/aegis/ue.yaml:ro']
+    cap_add: [NET_ADMIN]
+    devices: ['/dev/net/tun:/dev/net/tun']
+    networks: {radio: {ipv4_address: 10.100.4.3}}
+  endpoint:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    pull_policy: never
+    labels: {aegis.lab: net}
+    volumes: ['./probe.py:/probe.py:ro']
+    command: [python, -u, /probe.py, endpoint]
+    networks: {n6: {ipv4_address: 10.100.5.10}}
+  endpoint-route:
+    image: ${UERANSIM_IMAGE}
+    pull_policy: never
+    labels: {aegis.lab: net}
+    network_mode: service:endpoint
+    cap_add: [NET_ADMIN]
+    command: [/bin/sh, -ec, 'ip route replace 10.45.0.0/16 via 10.100.5.7 && exec sleep infinity']
+  witness:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    pull_policy: never
+    labels: {aegis.lab: net}
+    volumes: ['./probe.py:/probe.py:ro']
+    command: [sleep, infinity]
+    networks: {n6: {ipv4_address: 10.100.5.11}}
+  capture:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    pull_policy: never
+    labels: {aegis.lab: net}
+    volumes: ['./probe.py:/probe.py:ro']
+    network_mode: service:upf
+    cap_add: [NET_RAW]
+    command: [python, -u, /probe.py, capture]
+  phone:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    pull_policy: never
+    labels: {aegis.lab: net}
+    volumes: ['./probe.py:/probe.py:ro']
+    network_mode: service:ue
+    cap_add: [NET_RAW]
+    command: [sleep, infinity]
+
+networks:
+  sbi:
+    internal: true
+    ipam:
+      config: [{subnet: 10.100.0.0/24}]
+  n2:
+    internal: true
+    ipam:
+      config: [{subnet: 10.100.1.0/24}]
+  n3:
+    internal: true
+    ipam:
+      config: [{subnet: 10.100.2.0/24}]
+  n4:
+    internal: true
+    ipam:
+      config: [{subnet: 10.100.3.0/24}]
+  radio:
+    internal: true
+    ipam:
+      config: [{subnet: 10.100.4.0/24}]
+  n6:
+    ipam:
+      config: [{subnet: 10.100.5.0/24}]

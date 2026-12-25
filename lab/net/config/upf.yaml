@@ -1,0 +1,14 @@
+global:
+  max:
+    ue: 16
+upf:
+  pfcp:
+    server:
+      - address: 10.100.3.7
+  gtpu:
+    server:
+      - address: 10.100.2.7
+  session:
+    - subnet: 10.45.0.0/16
+      gateway: 10.45.0.1
+      dnn: internet

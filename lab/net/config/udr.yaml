@@ -1,0 +1,12 @@
+db_uri: mongodb://10.100.0.30/open5gs
+global:
+  max:
+    ue: 16
+udr:
+  sbi:
+    server:
+      - address: 10.100.0.20
+        port: 7777
+    client:
+      scp:
+        - uri: http://10.100.0.3:7777

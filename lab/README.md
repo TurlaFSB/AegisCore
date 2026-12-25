@@ -7,7 +7,7 @@ This directory builds the two images the experiments run on, from source, at pin
 | `aegis-lab/open5gs` | [Open5GS](https://github.com/open5gs/open5gs) `v2.8.0` (annotated tag, object `f2808a2fe0accd438008ff0564fe9ff4bba3d6ae`) | `157f611a530e292e40ec50f9d23f0ef5d4fcd6a6` |
 | `aegis-lab/ueransim` | [UERANSIM](https://github.com/aligungr/UERANSIM) `v3.3.0` (lightweight tag) | `6bf5a1a96aaef6ae8778b9d8b477ac6e2bbf8156` |
 
-This stage builds and checks packaging only. It starts no core network function, creates no network, attaches no subscriber and contains no Guard, Sentinel or observer. We found no verified upstream runtime image for these revisions, which is why the images are built here.
+This stage builds and checks packaging only. It starts no core network function, creates no network, attaches no subscriber and contains no Guard, Sentinel or observer. We found no verified upstream runtime image for these revisions, which is why the images are built here. The first run that does start these images is [`net/`](net/README.md).
 
 ## Files
 

@@ -1,0 +1,11 @@
+global:
+  max:
+    ue: 16
+udm:
+  sbi:
+    server:
+      - address: 10.100.0.12
+        port: 7777
+    client:
+      scp:
+        - uri: http://10.100.0.3:7777
