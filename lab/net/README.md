@@ -1,14 +1,19 @@
-# Phone-path trial
+# Phone-path measurement rehearsal
 
-One Open5GS core, one UERANSIM gNB and UE with one synthetic subscriber, and one UDP endpoint. The trial asks a single question: does the phone's traffic really cross the core, so that a later restart experiment measures what we think it measures?
+One Open5GS core, one UERANSIM gNB and UE with one synthetic subscriber, and one UDP endpoint. The rehearsal checks the measuring equipment before any restart experiment: fixed-rate probes, a capture that does not live in the function to be restarted, and an offline check that matches every probe by its exact text. It restarts nothing and makes no recovery claim.
 
 ```bash
-bash lab/net/lab.sh            # run one trial and tear the lab down
+bash lab/net/lab.sh            # one rehearsal, about two minutes of probing and setup; tears the lab down
 KEEP=1 bash lab/net/lab.sh     # leave it running for inspection
-docker compose -f lab/net/compose.yaml down -v   # remove a kept or stuck lab
 ```
 
-Run it from a clean checkout with both lab images present (see [`../README.md`](../README.md)). It needs `jq`, and `/dev/net/tun` and SCTP in the Docker VM. Set `OPEN5GS_IMAGE` or `UERANSIM_IMAGE` to use other tags; only the two default tags are compared with a recorded image ID.
+To remove a kept or stuck lab:
+
+```bash
+OPEN5GS_IMAGE=x UERANSIM_IMAGE=x docker compose -p aegis-net -f lab/net/compose.yaml down -v
+```
+
+Run it from a clean checkout with both lab images present (see [`../README.md`](../README.md)). It needs `jq`, `python3`, `flock`, and `/dev/net/tun` and SCTP in the Docker VM. Set `AEGIS_ALLOW_DIRTY=1` to run uncommitted changes; the changes are listed in `revision.txt`. `OPEN5GS_IMAGE` and `UERANSIM_IMAGE` select other tags; only the two default tags are compared with a recorded image ID.
 
 ## Path
 
@@ -25,25 +30,34 @@ phone (uesimtun0) -> UE -> gNB ==N3 GTP-U==> UPF (ogstun) -> endpoint
 | radio | 10.100.4.0/24 | gNB, UE (simulated radio) |
 | n6 | 10.100.5.0/24 | UPF, endpoint, witness |
 
-The phone pool is 10.45.0.0/16. There is no NAT: the endpoint routes that pool through the UPF, so it logs the phone's own address. All networks except n6 are `internal`.
+The phone pool is 10.45.0.0/16. There is no NAT: the endpoint routes that pool through the UPF, so it logs the phone's own address.
 
-## Pass conditions
+All networks except n6 are `internal`. n6 cannot be: Docker then drops packets carrying phone addresses. Instead the UPF, endpoint and witness have their default route removed, and the script stops if one is left. This removes the route out, not the bridge: the host's address on n6 stays reachable, and a process with `NET_ADMIN` could add a route again.
 
-| Phase | Action | Required |
-|---|---|---|
-| baseline | 10 numbered probes from the phone | all echoed, all received from the phone's address, all seen inside GTP-U on N3 |
-| cut | UPF tunnel device down, 5 probes | none echoed or received, all 5 still arrive at the UPF on N3, the witness still reaches the endpoint |
-| restored | tunnel device up, 10 probes | same as baseline |
+## What one run does
 
-Probes are matched by their unique text. Exit status 0 is PASS, 1 is FAIL, 2 is INCONCLUSIVE (a capture is missing while every path check passed) or a lab that did not come up.
+The witness (on n6) and the phone each send one numbered probe every 100 ms, without waiting for replies. After about 8 s the UPF tunnel device is taken down for about 8 s, then restored. Capture runs at the gNB and records GTP-U in both directions.
+
+`validate.py` then reads only the saved records. Probes within 0.5 s of a tunnel command are kept but not judged. Each other phase needs at least 50.
+
+| Phase | Required for every probe |
+|---|---|
+| base, restored | one echo within 1 s, one endpoint receipt from the phone's address, one uplink and one downlink G-PDU |
+| cut | one uplink G-PDU; no echo, no endpoint receipt, no downlink |
+| witness, whole run | one echo within 1 s and one endpoint receipt |
+
+It also requires a complete slot list, no local send errors or skipped slots, 99th percentile send lateness of 20 ms or less, and a capture that covers the whole interval with no dropped or unreadable packets. After a PASS the script changes one captured probe number in a copy of the records; the check must reject that copy.
+
+Exit status 0 is PASS, 1 is FAIL (the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict and the teardown separately.
 
 ## Evidence
 
-`runs/net-<id>/` (gitignored) holds `verdict.txt`, `revision.txt`, `images.txt`, the `sent-*`, `capture` and `endpoint` records, and all service logs.
+`runs/net-<id>/` (gitignored) holds `summary.txt`, `verdict.txt`, `report.json`, `meta.json` (run ID and tunnel command times), `revision.txt`, `images.txt`, `containers.txt`, `routes.txt`, the `sent-*`, `capture` and `endpoint` records, and the service logs.
 
 ## Limits
 
-- Taking the tunnel device down is a test of the measurement path. It is not a UPF failure or restart, and nothing here measures recovery.
-- The capture runs inside the UPF's network namespace. It is evidence about the path, not the independent phone-side observer the study needs.
+- Taking the tunnel device down is a test of the measurement path. It is not a UPF failure or restart.
+- The capture shows what left and reached the gNB. It does not show what happened inside the UPF.
+- Nothing here tracks registration or PDU session events, so it cannot say whether a session survived anything.
+- The capture, phone and endpoint share one host and one clock.
 - The subscriber keys are the public UERANSIM example values. Never use real subscriber data.
-- One PASS shows one run on one host. Run it twice, from a clean start each time, before relying on it.

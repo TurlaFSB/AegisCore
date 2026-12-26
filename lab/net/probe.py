@@ -1,6 +1,7 @@
-"""Phone-path probes: endpoint, sender and N3 capture. Standard library only."""
+"""Phone-path probes: endpoint, fixed-rate sender and N3 capture. Standard library only."""
 import fcntl
 import json
+import select
 import socket
 import struct
 import sys
@@ -8,21 +9,24 @@ import time
 
 PORT = 9000
 PREFIX = b"aegis "
+INTERVAL = 0.1
+DRAIN = 1.5
+ETH_P_ALL, SOL_PACKET, PACKET_STATISTICS, OUTGOING = 3, 263, 6, 4
 
 
-def emit(**fields):
-    fields.update(wall=time.time(), mono=time.monotonic())
-    print(json.dumps(fields), flush=True)
+def emit(event, **fields):
+    fields.setdefault("mono", time.monotonic())
+    print(json.dumps({"event": event, "wall": time.time(), **fields}), flush=True)
 
 
 def endpoint():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("0.0.0.0", PORT))
-    emit(event="ready")
+    emit("ready")
     while True:
         data, peer = s.recvfrom(2048)
         if data.startswith(PREFIX):
-            emit(event="received", token=data.decode(), src=peer[0])
+            emit("received", token=data.decode(errors="replace"), src=peer[0], sport=peer[1])
             s.sendto(data, peer)
 
 
@@ -32,68 +36,127 @@ def address_of(ifname):
     return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, request)[20:24])
 
 
-def send(dest, tag, count, ifname):
+def send(dest, run, stream, ifname, slots):
+    """Send one probe per 100 ms slot, whatever happens to earlier probes."""
+    slots = int(slots)
     source = address_of(ifname)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode() + b"\0")
     s.bind((source, 0))
-    s.settimeout(1.0)
-    for seq in range(int(count)):
-        token = f"aegis {tag} {seq}"
-        echoed, error = False, None
-        try:
-            s.sendto(token.encode(), (dest, PORT))
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline and not echoed:
-                echoed = s.recv(2048) == token.encode()
-        except socket.timeout:
-            pass
-        except OSError as exc:
-            error = str(exc)
-        emit(event="sent", token=token, src=source, echoed=echoed, error=error)
-        time.sleep(0.2)
+    s.setblocking(False)
+
+    def receive_until(when):
+        while True:
+            wait = when - time.monotonic()
+            if wait <= 0:
+                return
+            if not select.select([s], [], [], wait)[0]:
+                return
+            try:
+                data, peer = s.recvfrom(2048)
+            except OSError:
+                continue
+            emit("rx", token=data.decode(errors="replace"), peer=peer[0], peer_port=peer[1])
+
+    start = time.monotonic() + 0.2
+    emit("start", stream=stream, src=source, sport=s.getsockname()[1], slots=slots,
+         ifindex=socket.if_nametoindex(ifname))
+    for seq in range(slots):
+        planned = start + seq * INTERVAL
+        receive_until(planned)
+        token, now = f"aegis {run} {stream} {seq}", time.monotonic()
+        status, error = "sent", None
+        if now - planned >= INTERVAL:
+            status = "skipped"  # never send catch-up bursts
+        else:
+            try:
+                s.sendto(token.encode(), (dest, PORT))
+            except OSError as exc:
+                status, error = "error", str(exc)
+        emit("tx", token=token, seq=seq, planned=planned, mono=now, status=status, error=error)
+    receive_until(start + slots * INTERVAL + DRAIN)
+    emit("end")
 
 
-def inner_udp(packet):
-    """Return (source IP, payload) of an IPv4/UDP packet, else None."""
+def udp_packet(packet):
+    """Return addresses, ports and payload of a complete IPv4/UDP packet, else None."""
     if len(packet) < 28 or packet[0] >> 4 != 4 or packet[9] != 17:
         return None
     start = (packet[0] & 15) * 4
-    return socket.inet_ntoa(packet[12:16]), packet[start + 8:]
+    total = struct.unpack("!H", packet[2:4])[0]
+    if start < 20 or total > len(packet) or total < start + 8:
+        return None
+    sport, dport, length = struct.unpack("!HHH", packet[start:start + 6])
+    if length < 8 or start + length > total:
+        return None
+    return {"src": socket.inet_ntoa(packet[12:16]), "dst": socket.inet_ntoa(packet[16:20]),
+            "sport": sport, "dport": dport, "payload": packet[start + 8:start + length]}
 
 
 def gtpu_payload(data):
     """Strip a GTP-U G-PDU header, including optional and extension fields."""
     if len(data) < 8 or data[0] >> 5 != 1 or data[1] != 255:
         return None
+    end = 8 + struct.unpack("!H", data[2:4])[0]
+    if end > len(data):
+        return None
     offset = 8
     if data[0] & 7:
         offset = 12
+        if end < offset:
+            return None
         following = data[11] if data[0] & 4 else 0
         while following:
-            if offset >= len(data) or data[offset] == 0:
+            if offset >= end or data[offset] == 0 or offset + data[offset] * 4 > end:
                 return None
             length = data[offset] * 4
             following = data[offset + length - 1]
             offset += length
-    return data[offset:]
+    return data[offset:end]
 
 
-def capture():
-    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
-    emit(event="ready")
+def capture(address):
+    """Record probes inside G-PDUs, both directions, on the interface holding address."""
+    ifname = None
+    for _, name in socket.if_nameindex():
+        try:
+            if address_of(name) == address:
+                ifname = name
+        except OSError:
+            continue
+    if ifname is None:
+        sys.exit(f"no interface has address {address}")
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(ETH_P_ALL))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    s.bind((ifname, ETH_P_ALL))
+    s.settimeout(0.2)
+    emit("ready", ifname=ifname)
+    unparsed, reported = 0, time.monotonic()
     while True:
-        packet, meta = s.recvfrom(65535)
-        outer = inner_udp(packet)
-        if outer is None:
+        if time.monotonic() - reported >= 1:
+            _, drops = struct.unpack("II", s.getsockopt(SOL_PACKET, PACKET_STATISTICS, 8))
+            emit("health", drops=drops, unparsed=unparsed)
+            unparsed, reported = 0, time.monotonic()
+        try:
+            packet, meta = s.recvfrom(65535)
+        except socket.timeout:
             continue
-        start = (packet[0] & 15) * 4
-        if struct.unpack("!H", packet[start + 2:start + 4])[0] != 2152:
+        if meta[0] != ifname or meta[1] != 0x0800:
             continue
-        inner = inner_udp(gtpu_payload(outer[1]) or b"")
-        if inner and inner[1].startswith(PREFIX):
-            emit(event="gtpu", token=inner[1].decode(errors="replace"), inner_src=inner[0],
-                 outer_src=outer[0], outer_dst=socket.inet_ntoa(packet[16:20]), ifname=meta[0])
+        outer = udp_packet(packet)
+        if outer is None or outer["dport"] != 2152 or outer["payload"][1:2] != b"\xff":
+            continue
+        body = gtpu_payload(outer["payload"])
+        inner = udp_packet(body) if body is not None else None
+        if inner is None:
+            unparsed += 1
+            continue
+        if inner["payload"].startswith(PREFIX):
+            emit("gtpu", token=inner["payload"].decode(errors="replace"),
+                 outgoing=meta[2] == OUTGOING, teid=outer["payload"][4:8].hex(),
+                 outer_src=outer["src"], outer_dst=outer["dst"],
+                 inner_src=inner["src"], inner_sport=inner["sport"],
+                 inner_dst=inner["dst"], inner_dport=inner["dport"])
 
 
 if __name__ == "__main__":

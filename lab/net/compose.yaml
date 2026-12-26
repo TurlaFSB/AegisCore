@@ -7,6 +7,7 @@ x-nf: &nf
 
 services:
   mongo:
+    labels: {aegis.lab: net}
     image: mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c
     pull_policy: never
     networks: {sbi: {ipv4_address: 10.100.0.30}}
@@ -81,7 +82,7 @@ services:
       n4: {ipv4_address: 10.100.3.4}
   upf:
     <<: *nf
-    command: [/bin/sh, -ec, 'ip tuntap add name ogstun mode tun; ip addr add 10.45.0.1/16 dev ogstun; ip link set ogstun up; exec open5gs-upfd -c /etc/aegis/upf.yaml']
+    command: [/bin/sh, -ec, 'ip tuntap add name ogstun mode tun; ip addr add 10.45.0.1/16 dev ogstun; ip link set ogstun up; ip route del default || true; exec open5gs-upfd -c /etc/aegis/upf.yaml']
     volumes: ['./config/upf.yaml:/etc/aegis/upf.yaml:ro']
     networks:
       n4: {ipv4_address: 10.100.3.7}
@@ -128,7 +129,7 @@ services:
     labels: {aegis.lab: net}
     network_mode: service:endpoint
     cap_add: [NET_ADMIN]
-    command: [/bin/sh, -ec, 'ip route replace 10.45.0.0/16 via 10.100.5.7 && exec sleep infinity']
+    command: [/bin/sh, -ec, 'ip route replace 10.45.0.0/16 via 10.100.5.7; ip route del default || true; exec sleep infinity']
   witness:
     image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     pull_policy: never
@@ -136,14 +137,21 @@ services:
     volumes: ['./probe.py:/probe.py:ro']
     command: [sleep, infinity]
     networks: {n6: {ipv4_address: 10.100.5.11}}
+  witness-route:
+    image: ${UERANSIM_IMAGE}
+    pull_policy: never
+    labels: {aegis.lab: net}
+    network_mode: service:witness
+    cap_add: [NET_ADMIN]
+    command: [/bin/sh, -ec, 'ip route del default || true; exec sleep infinity']
   capture:
     image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     pull_policy: never
     labels: {aegis.lab: net}
     volumes: ['./probe.py:/probe.py:ro']
-    network_mode: service:upf
+    network_mode: service:gnb
     cap_add: [NET_RAW]
-    command: [python, -u, /probe.py, capture]
+    command: [python, -u, /probe.py, capture, 10.100.2.2]
   phone:
     image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     pull_policy: never
@@ -174,6 +182,8 @@ networks:
     internal: true
     ipam:
       config: [{subnet: 10.100.4.0/24}]
+  # n6 cannot be internal: Docker then drops the phone's forwarded addresses.
+  # Its containers have their default route removed instead.
   n6:
     ipam:
       config: [{subnet: 10.100.5.0/24}]
