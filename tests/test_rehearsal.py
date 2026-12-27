@@ -1,0 +1,205 @@
+"""Damaged-record tests for lab/net/validate.py. No Docker, network or laptop data.
+
+    python3 -m unittest discover -s tests -p test_rehearsal.py -v
+    python3 tests/test_rehearsal.py --case sparse     run one case, exit as the validator does
+"""
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+VALIDATOR = Path(__file__).resolve().parent.parent / "lab" / "net" / "validate.py"
+RUN = "20261226T000000Z-1234"
+UE, EP, GNB, UPF = "10.45.0.2", "10.100.5.10", "10.100.2.2", "10.100.2.7"
+INPUTS = ("meta.json", "sent-phone.ndjson", "sent-witness.ndjson", "endpoint.ndjson", "capture.ndjson")
+
+
+def event(kind, mono, **fields):
+    return dict(event=kind, mono=mono, wall=1800000000 + mono, **fields)
+
+
+def clean():
+    """A complete synthetic run: tunnel down from about 110 s to 118 s."""
+    meta = dict(run=RUN, ue_ip=UE, endpoint=EP, gnb_n3=GNB, upf_n3=UPF,
+                transitions=dict(down_before=110.02, down_after=110.15, up_before=118.25, up_after=118.4))
+    phone, witness = [], []
+    endpoint = [event("ready", 98)]
+    capture = [event("ready", 99, ifname="eth0")]
+    capture += [event("health", i, drops=0, unparsed=0) for i in range(100, 164)]
+    for rows, name, src, port, start, slots in ((phone, "phone", UE, 41000, 102, 450),
+                                                (witness, "witness", "10.100.5.11", 42000, 100, 600)):
+        rows.append(event("start", start - 0.2, src=src, sport=port, stream=name, ifindex=3, slots=slots))
+        for i in range(slots):
+            t = start + i * 0.1
+            token = f"aegis {RUN} {name} {i}"
+            rows.append(event("tx", t + 0.001, token=token, seq=i, planned=t, status="sent", error=None))
+            through = name == "witness" or not 110.1 <= t < 118.3
+            if through:
+                endpoint.append(event("received", t + 0.004, token=token, src=src, sport=port))
+                rows.append(event("rx", t + 0.008, token=token, peer=EP, peer_port=9000))
+            if name == "phone":
+                for out in ([True, False] if through else [True]):
+                    a, b, x, y, j, k = (GNB, UPF, UE, EP, port, 9000) if out else (UPF, GNB, EP, UE, 9000, port)
+                    capture.append(event("gtpu", t + (0.002 if out else 0.006), token=token, outgoing=out,
+                                         outer_src=a, outer_dst=b, inner_src=x, inner_dst=y,
+                                         inner_sport=j, inner_dport=k, teid="00000001"))
+        rows.append(event("end", t + 1.6))
+    endpoint.sort(key=lambda r: r["mono"])
+    capture.sort(key=lambda r: r["mono"])
+    return meta, {"sent-phone": phone, "sent-witness": witness, "endpoint": endpoint, "capture": capture}
+
+
+def damage(case, meta, data):
+    p, w, e, c = (data[k] for k in ("sent-phone", "sent-witness", "endpoint", "capture"))
+    up = next(r for r in c if r.get("outgoing"))
+    cut = next(r for r in p if r.get("seq") == 110)
+    first_tx, first_rx = p[1], p[2]
+    if case == "swap":
+        up["token"] = up["token"][:-1] + "999999"
+    elif case == "duplicate":
+        c.insert(c.index(up), dict(up))
+    elif case == "cut_error":
+        cut.update(status="error", error="send")
+    elif case == "no_cut_tx":
+        p.remove(cut)
+    elif case == "no_witness":
+        w.clear()
+    elif case == "real_drop":
+        next(r for r in c if r["event"] == "health")["drops"] = 1
+    elif case == "late":
+        first_rx["mono"] = first_tx["mono"] + 1.2
+    elif case == "within_deadline":
+        first_rx["mono"] = first_tx["mono"] + 0.999
+    elif case == "past_deadline":
+        first_rx["mono"] = first_tx["mono"] + 1.001
+    elif case == "hole":
+        c[:] = [r for r in c if r["event"] != "health" or r["mono"] == 163]
+    elif case == "no_counters":
+        for r in c:
+            if r["event"] == "health":
+                del r["drops"], r["unparsed"]
+    elif case == "two_end":
+        p.append(p[-1])
+    elif case == "wrong_meta":
+        p[0].update(stream="witness", ifindex=-2)
+    elif case == "wrong_seq":
+        first_tx["seq"] = 77
+    elif case == "bad_source":
+        next(r for r in e if " witness " in r.get("token", "")).update(src=UE, sport=7)
+    elif case == "negative_rtt":
+        first_rx["mono"] = 101
+    elif case == "time_shift":
+        cut["mono"] = 121
+    elif case == "grid":
+        first_tx["planned"] = 90
+    elif case == "no_teid":
+        del up["teid"]
+    elif case == "no_endpoint":
+        e.clear()
+    elif case == "nan":
+        first_rx["mono"] = float("nan")
+    elif case == "no_capture":
+        c.clear()
+    elif case == "early_end":
+        p[-1]["mono"] = 103
+    elif case == "stale_ready":
+        c.append(event("ready", 104, ifname="eth9"))
+    elif case == "sparse":
+        w[0]["slots"] = 2
+        w[:] = w[:3] + [w[-1]]
+    elif case == "bool_seq":
+        first_tx["seq"] = False
+    elif case == "endpoint_token":
+        e[5]["token"] = "aegis"
+    elif case == "wrong_peer":
+        first_rx["peer"] = "1.2.3.4"
+    elif case == "missing_rx":
+        p.remove(first_rx)
+    elif case == "bad_meta":
+        meta["transitions"]["up_after"] = "soon"
+    elif case not in ("clean", "truncated", "duplicate_key"):
+        raise SystemExit(f"unknown case {case}")
+
+
+CASES = {
+    "clean": (0, None), "within_deadline": (0, None),
+    "late": (1, "E_ECHO"), "past_deadline": (1, "E_ECHO"), "duplicate": (1, "E_DUPLICATE_N3"),
+    "wrong_peer": (1, "E_PEER"), "missing_rx": (1, "E_ECHO"),
+    "swap": (2, "E_UNKNOWN_TOKEN"), "cut_error": (2, "E_PHONE_SEND"), "no_cut_tx": (2, "E_PHONE_SLOTS"),
+    "no_witness": (2, "E_MISSING"), "real_drop": (2, "E_CAPTURE_DROP"), "hole": (2, "E_CAPTURE_GAP"),
+    "no_counters": (2, "E_FIELDS"), "two_end": (2, "E_PHONE_BOUNDS"), "wrong_meta": (2, "E_FIELDS"),
+    "wrong_seq": (2, "E_PHONE_SLOTS"), "bad_source": (2, "E_WITNESS_SOURCE"),
+    "negative_rtt": (2, "E_CAUSAL"), "time_shift": (2, "E_PHONE_LATE"), "grid": (2, "E_PHONE_GRID"),
+    "no_teid": (2, "E_FIELDS"), "no_endpoint": (2, "E_MISSING"), "nan": (2, "E_PARSE"),
+    "no_capture": (2, "E_MISSING"), "early_end": (2, "E_PHONE_BOUNDS"),
+    "stale_ready": (2, "E_CAPTURE_READY"), "sparse": (2, "E_WITNESS_SLOTS"), "bool_seq": (2, "E_FIELDS"),
+    "endpoint_token": (2, "E_UNKNOWN_TOKEN"), "bad_meta": (2, "E_META"),
+    "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
+}
+
+
+def write(folder, meta, data):
+    (folder / "meta.json").write_text(json.dumps(meta))
+    for name, rows in data.items():
+        if rows:
+            (folder / f"{name}.ndjson").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def call(folder, *options):
+    return subprocess.run([sys.executable, "-I", str(VALIDATOR), *options, str(folder)],
+                          capture_output=True, text=True, timeout=60)
+
+
+def hashes(folder):
+    return {n: hashlib.sha256((folder / n).read_bytes()).hexdigest() for n in INPUTS if (folder / n).exists()}
+
+
+def run_case(case):
+    """Return the CLI result, the saved report and whether the inputs were left alone."""
+    meta, data = clean()
+    damage(case, meta, data)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        write(folder, meta, data)
+        if case == "truncated":
+            first = call(folder)
+            assert first.returncode == 0, "fixture must pass before truncation"
+            with (folder / "capture.ndjson").open("a") as handle:
+                handle.write("{")
+        if case == "duplicate_key":
+            path = folder / "capture.ndjson"
+            path.write_text(path.read_text().replace('"event": "ready"', '"event": "ready", "event": "ready"', 1))
+        before = hashes(folder)
+        result = call(folder)
+        report = json.loads((folder / "report.json").read_text())
+        return result, report, before == hashes(folder)
+
+
+class Rehearsal(unittest.TestCase):
+    def test_cases(self):
+        for case, (status, reason) in CASES.items():
+            with self.subTest(case):
+                result, report, untouched = run_case(case)
+                self.assertEqual(result.returncode, status, report["evidence"][:3] + report["path"][:3])
+                self.assertEqual(report["verdict"], ["PASS", "FAIL", "INCONCLUSIVE"][status])
+                if reason:
+                    self.assertIn(reason, report["reasons"])
+                self.assertNotIn("E_INTERNAL", report["reasons"])
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertTrue(untouched)
+
+    def test_corruption_check_rejects_a_swapped_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(Path(tmp), *clean())
+            self.assertEqual(call(Path(tmp), "--corruption-check").returncode, 0)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--case"] and len(sys.argv) == 3:
+        outcome, saved, _ = run_case(sys.argv[2])
+        print(f"{sys.argv[2]}: {saved['verdict']} {' '.join(saved['reasons'])}")
+        sys.exit(outcome.returncode)
+    unittest.main()

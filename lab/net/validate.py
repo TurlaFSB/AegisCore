@@ -2,167 +2,373 @@
 
     python3 validate.py RUN_DIR                      exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE
     python3 validate.py --corruption-check RUN_DIR   exit 0 if a damaged copy is rejected
+
+The records are checked before the path is judged. Anything missing, malformed or
+inconsistent gives INCONCLUSIVE, whatever the path appears to show. The expected
+schedule and addresses are fixed here and never taken from the files being checked.
 """
+import hashlib
 import json
+import math
+import os
 import shutil
 import sys
 import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-GUARD = 0.5          # seconds excluded on each side of a tunnel command
-DEADLINE = 1.0       # an echo later than this does not count
-MIN_SLOTS = 50       # required in each of the three phases
+PROFILE, SCHEMA = "rehearsal-v1", 1
+SLOTS = {"phone": 450, "witness": 600}
+INTERVAL, START_LEAD, DRAIN = 0.1, 0.2, 1.5
+ENDPOINT, GNB, UPF, WITNESS = "10.100.5.10", "10.100.2.2", "10.100.2.7", "10.100.5.11"
+UE_PREFIX = "10.45."
+PORT = 9000
+GUARD = 0.5            # seconds excluded on each side of a tunnel command
+DEADLINE = 1.0         # an echo later than this does not count
+MIN_SLOTS = 50         # required in each judged phase
 MAX_P99_LATE = 0.020
-EVENTS = ("sent-phone", "sent-witness", "endpoint", "capture")
+MAX_HEALTH_GAP = 1.5
+MAX_FILE, MAX_RECORD = 16 * 1024 * 1024, 32 * 1024
+EPSILON = 1e-6
+
+NUMBER, TEXT, COUNT, FLAG, MAYBE_TEXT = "number", "text", "count", "flag", "maybe text"
+PROBE = {
+    "start": {"stream": TEXT, "src": TEXT, "sport": COUNT, "slots": COUNT, "ifindex": COUNT},
+    "tx": {"token": TEXT, "seq": COUNT, "planned": NUMBER, "status": TEXT, "error": MAYBE_TEXT},
+    "rx": {"token": TEXT, "peer": TEXT, "peer_port": COUNT},
+    "end": {},
+}
+KINDS = {
+    "sent-phone": PROBE,
+    "sent-witness": PROBE,
+    "endpoint": {"ready": {}, "received": {"token": TEXT, "src": TEXT, "sport": COUNT}},
+    "capture": {
+        "ready": {"ifname": TEXT},
+        "health": {"drops": COUNT, "unparsed": COUNT},
+        "gtpu": {"token": TEXT, "outgoing": FLAG, "teid": TEXT, "outer_src": TEXT, "outer_dst": TEXT,
+                 "inner_src": TEXT, "inner_sport": COUNT, "inner_dst": TEXT, "inner_dport": COUNT},
+    },
+}
 
 
-def records(run, name):
-    path = run / f"{name}.ndjson"
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+class Bad(Exception):
+    """An input cannot be admitted. The message never quotes the offending text."""
+
+
+def reject(*_):
+    raise ValueError("forbidden value")
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("number out of range")
+    return value
+
+
+def parse(raw):
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject, parse_float=finite)
+    if not isinstance(value, dict):
+        raise ValueError("not an object")
+    return value
+
+
+def is_kind(value, kind):
+    if kind == NUMBER:
+        return type(value) in (int, float)
+    if kind == TEXT:
+        return type(value) is str
+    if kind == COUNT:
+        return type(value) is int and value >= 0
+    if kind == FLAG:
+        return type(value) is bool
+    return value is None or type(value) is str
+
+
+def read(run, filename, digests):
+    path = run / filename
+    if path.is_symlink() or not path.is_file():
+        raise Bad(f"E_MISSING: {filename} is missing or not a regular file")
+    if path.stat().st_size > MAX_FILE:
+        raise Bad(f"E_SIZE: {filename} is too large")
+    data = path.read_bytes()
+    digests[filename] = hashlib.sha256(data).hexdigest()
+    return data
+
+
+def records(run, name, digests=None):
+    data = read(run, f"{name}.ndjson", {} if digests is None else digests)
+    if not data.endswith(b"\n"):
+        raise Bad(f"E_PARSE: {name}.ndjson is empty or ends inside a record")
+    rows = []
+    for number, line in enumerate(data[:-1].split(b"\n"), 1):
+        where = f"{name}.ndjson line {number}"
+        if len(line) > MAX_RECORD:
+            raise Bad(f"E_SIZE: {where} is too long")
+        try:
+            row = parse(line)
+        except (ValueError, RecursionError):
+            raise Bad(f"E_PARSE: {where} is not a strict JSON object") from None
+        fields = KINDS[name].get(row.get("event")) if type(row.get("event")) is str else None
+        if fields is None:
+            raise Bad(f"E_EVENT: {where} has an unknown event")
+        fields = dict(fields, event=TEXT, mono=NUMBER, wall=NUMBER)
+        if set(row) != set(fields) or not all(is_kind(row[k], kind) for k, kind in fields.items()):
+            raise Bad(f"E_FIELDS: {where} has missing, extra or mistyped fields")
+        rows.append(row)
+    return rows
+
+
+def read_meta(run, digests):
+    try:
+        meta = parse(read(run, "meta.json", digests))
+        times = meta["transitions"]
+        names = ("down_before", "down_after", "up_before", "up_after")
+        ok = (set(meta) == {"run", "ue_ip", "endpoint", "gnb_n3", "upf_n3", "transitions"}
+              and set(times) == set(names) and all(is_kind(times[n], NUMBER) for n in names)
+              and type(meta["run"]) is str and meta["run"].replace("-", "").isalnum()
+              and type(meta["ue_ip"]) is str and meta["ue_ip"].startswith(UE_PREFIX)
+              and (meta["endpoint"], meta["gnb_n3"], meta["upf_n3"]) == (ENDPOINT, GNB, UPF)
+              and times["down_before"] <= times["down_after"] < times["up_before"] <= times["up_after"])
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        ok = False
+    if not ok:
+        raise Bad("E_META: meta.json is invalid")
+    return meta
 
 
 class Report:
     def __init__(self):
-        self.path, self.evidence, self.phases = [], [], {}
+        self.path, self.evidence, self.phases, self.digests, self.run = [], [], {}, {}, None
 
     def verdict(self):
-        return "FAIL" if self.path else "INCONCLUSIVE" if self.evidence else "PASS"
+        return "INCONCLUSIVE" if self.evidence else "FAIL" if self.path else "PASS"
+
+    def as_dict(self):
+        reasons = sorted({line.split(":", 1)[0] for line in self.evidence + self.path if line.startswith("E_")})
+        return {"profile": PROFILE, "schema": SCHEMA, "run": self.run, "verdict": self.verdict(),
+                "reasons": reasons, "phases": self.phases, "path": self.path, "evidence": self.evidence,
+                "inputs": self.digests}
 
 
-def ledger(report, rows, label, run_id):
-    """Check one sender's slot ledger and return its tx rows by token."""
-    start = [r for r in rows if r["event"] == "start"]
+def ledger(report, rows, stream, run_id, source):
+    """Check one sender's slot ledger. Returns (start, end, tx by token) or None."""
+    code, slots = stream.upper(), SLOTS[stream]
+    problem = report.evidence.append
+    kinds = [r["event"] for r in rows]
+    if kinds.count("start") != 1 or kinds.count("end") != 1 or kinds[0] != "start" or kinds[-1] != "end":
+        problem(f"E_{code}_BOUNDS: need one first start and one last end")
+        return None
+    start, end = rows[0], rows[-1]
+    if (start["stream"], start["slots"]) != (stream, slots) or start["ifindex"] < 1 or not 0 < start["sport"] < 65536:
+        problem(f"E_{code}_SLOTS: start record does not match the {slots} slot profile")
+    if start["src"] != source:
+        problem(f"E_{code}_SOURCE: sender address is not the expected one")
     tx = [r for r in rows if r["event"] == "tx"]
-    if len(start) != 1 or not any(r["event"] == "end" for r in rows):
-        report.evidence.append(f"{label}: sender did not start and finish exactly once")
-        return {}, {}
-    start = start[0]
-    expected = [f"aegis {run_id} {label} {seq}" for seq in range(start["slots"])]
-    if [r["token"] for r in tx] != expected:
-        report.evidence.append(f"{label}: slot ledger is incomplete or out of order")
-    bad = Counter(r["status"] for r in tx if r["status"] != "sent")
+    expected = [f"aegis {run_id} {stream} {seq}" for seq in range(slots)]
+    if [r["token"] for r in tx] != expected or [r["seq"] for r in tx] != list(range(slots)):
+        problem(f"E_{code}_SLOTS: slot ledger is incomplete or out of order")
+        return None
+    bad = Counter(r["status"] for r in tx if r["status"] != "sent" or r["error"] is not None)
     if bad:
-        report.evidence.append(f"{label}: local send problems {dict(bad)}")
-    late = sorted(r["mono"] - r["planned"] for r in tx)
-    if late and late[min(len(late) - 1, int(len(late) * 0.99))] > MAX_P99_LATE:
-        report.evidence.append(f"{label}: p99 send lateness above {MAX_P99_LATE * 1000:.0f} ms")
-    return {r["token"]: r for r in tx}, start
+        problem(f"E_{code}_SEND: local send problems {dict(bad)}")
+    first = tx[0]["planned"]
+    if not -EPSILON <= first - start["mono"] <= START_LEAD + EPSILON:
+        problem(f"E_{code}_GRID: first slot does not follow the start record")
+    if any(abs(r["planned"] - first - r["seq"] * INTERVAL) > EPSILON for r in tx):
+        problem(f"E_{code}_GRID: slots are not on the 100 ms grid")
+    late = [r["mono"] - r["planned"] for r in tx]
+    if any(not -EPSILON <= value < INTERVAL for value in late):
+        problem(f"E_{code}_LATE: a send time is before its slot or a whole slot late")
+    if sorted(late)[math.ceil(0.99 * len(late)) - 1] > MAX_P99_LATE:
+        problem(f"E_{code}_LATE: p99 send lateness above {MAX_P99_LATE * 1000:.0f} ms")
+    if any(b["mono"] < a["mono"] for a, b in zip(tx, tx[1:])) or tx[0]["mono"] < start["mono"]:
+        problem(f"E_{code}_ORDER: send times go backwards")
+    if end["mono"] < tx[-1]["planned"] + INTERVAL + DRAIN - EPSILON or end["mono"] < max(r["mono"] for r in rows):
+        problem(f"E_{code}_BOUNDS: the sender ended before its drain finished")
+    return start, end, {r["token"]: r for r in tx}
 
 
-def validate(run):
-    report = Report()
-    meta = json.loads((run / "meta.json").read_text())
-    data = {name: records(run, name) for name in EVENTS}
-    phone, phone_start = ledger(report, data["sent-phone"], "phone", meta["run"])
-    witness, witness_start = ledger(report, data["sent-witness"], "witness", meta["run"])
-    if not phone or not witness:
-        return report
-    if phone_start["src"] != meta["ue_ip"]:
-        report.evidence.append("phone: sender address is not the recorded phone address")
+def echoes(report, rows, sent, end):
+    found = defaultdict(list)
+    for r in rows:
+        if r["event"] != "rx":
+            continue
+        row = sent.get(r["token"])
+        if row is None:
+            report.evidence.append(f"E_UNKNOWN_TOKEN: unexpected reply {r['token']!r}")
+        elif not row["mono"] <= r["mono"] <= end["mono"]:
+            report.evidence.append(f"E_CAUSAL: reply outside its send-to-end interval for {r['token']!r}")
+        elif (r["peer"], r["peer_port"]) != (ENDPOINT, PORT):
+            report.path.append(f"E_PEER: reply from wrong peer for {r['token']!r}")
+        else:
+            found[r["token"]].append(r["mono"] - row["mono"])
+    return found
 
-    def echoes(rows, sent, label):
-        found = defaultdict(list)
-        for r in rows:
-            if r["event"] != "rx":
-                continue
-            if r["token"] not in sent:
-                report.evidence.append(f"{label}: unexpected reply {r['token']!r}")
-            elif (r["peer"], r["peer_port"]) != (meta["endpoint"], 9000):
-                report.path.append(f"{label}: reply from wrong peer for {r['token']!r}")
-            else:
-                found[r["token"]].append(r["mono"] - sent[r["token"]]["mono"])
-        return found
 
-    phone_rx = echoes(data["sent-phone"], phone, "phone")
-    witness_rx = echoes(data["sent-witness"], witness, "witness")
-
-    if not any(r["event"] == "ready" for r in data["endpoint"]):
-        report.evidence.append("endpoint: no ready record")
-    received = defaultdict(list)
-    for r in data["endpoint"]:
-        if r["event"] == "received" and r["token"].split()[1] == meta["run"]:
-            received[r["token"]].append((r["src"], r["sport"]))
-    for token in received:
-        if token not in phone and token not in witness:
-            report.evidence.append(f"endpoint: unexpected token {token!r}")
-
-    cap = data["capture"]
+def check_capture_health(report, cap, first_send, last_send):
+    problem = report.evidence.append
+    ready = [r for r in cap if r["event"] == "ready"]
     health = [r for r in cap if r["event"] in ("ready", "health")]
+    if len(ready) != 1 or health[0] is not ready[0] or not ready[0]["ifname"] or ready[0]["mono"] > first_send:
+        problem("E_CAPTURE_READY: need exactly one ready record before the first send")
+        return
+    times = [r["mono"] for r in health]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    needed = last_send + DEADLINE
+    if times[-1] < needed:
+        problem("E_CAPTURE_GAP: health records stop before the last deadline")
+    if any(gap <= 0 for gap in gaps) or any(gap > MAX_HEALTH_GAP and a < needed for a, gap in zip(times, gaps)):
+        problem("E_CAPTURE_GAP: health records are out of order or have a gap")
+    if any(r["drops"] or r["unparsed"] for r in health[1:]):
+        problem("E_CAPTURE_DROP: dropped or unparsed packets")
+
+
+def judge(run, report):
+    meta = read_meta(run, report.digests)
+    report.run = meta["run"]
+    data = {name: records(run, name, report.digests) for name in KINDS}
+    ue = meta["ue_ip"]
+    phone_ledger = ledger(report, data["sent-phone"], "phone", meta["run"], ue)
+    witness_ledger = ledger(report, data["sent-witness"], "witness", meta["run"], WITNESS)
+    if phone_ledger is None or witness_ledger is None:
+        return
+    phone_start, phone_end, phone = phone_ledger
+    witness_start, witness_end, witness = witness_ledger
+    phone_rx = echoes(report, data["sent-phone"], phone, phone_end)
+    witness_rx = echoes(report, data["sent-witness"], witness, witness_end)
     first = min(r["mono"] for r in phone.values())
     last = max(r["mono"] for r in phone.values())
-    if not health or health[0]["event"] != "ready" or health[0]["mono"] > first or health[-1]["mono"] < last + DEADLINE:
-        report.evidence.append("capture: health records do not cover the whole send interval")
-    if any(r.get("drops") or r.get("unparsed") for r in health):
-        report.evidence.append("capture: dropped or unparsed packets")
+    first_any = min(first, min(r["mono"] for r in witness.values()))
+
+    ready = [r for r in data["endpoint"] if r["event"] == "ready"]
+    if len(ready) != 1 or ready[0]["mono"] > first_any:
+        report.evidence.append("E_ENDPOINT_READY: need one endpoint ready record before traffic")
+    received = defaultdict(list)
+    for r in data["endpoint"]:
+        if r["event"] != "received":
+            continue
+        row = phone.get(r["token"]) or witness.get(r["token"])
+        if row is None:
+            report.evidence.append(f"E_UNKNOWN_TOKEN: endpoint saw unexpected token {r['token']!r}")
+        elif r["mono"] < row["mono"]:
+            report.evidence.append(f"E_CAUSAL: endpoint receipt before the send of {r['token']!r}")
+        else:
+            received[r["token"]].append((r["src"], r["sport"]))
+
+    check_capture_health(report, data["capture"], first_any, last)
 
     up, down = defaultdict(int), defaultdict(int)
-    ue, endpoint, gnb, upf = meta["ue_ip"], meta["endpoint"], meta["gnb_n3"], meta["upf_n3"]
-    for r in cap:
+    for r in data["capture"]:
         if r["event"] != "gtpu":
             continue
         token = r["token"]
         if token not in phone:
-            report.evidence.append(f"capture: unexpected token {token!r}")
+            report.evidence.append(f"E_UNKNOWN_TOKEN: capture saw unexpected token {token!r}")
             continue
+        if len(r["teid"]) != 8 or any(c not in "0123456789abcdef" for c in r["teid"]):
+            report.evidence.append(f"E_TEID: no valid tunnel identifier for {token!r}")
+        if r["mono"] < phone[token]["mono"] - DEADLINE:
+            report.evidence.append(f"E_CAUSAL: captured well before the send of {token!r}")
         shape = (r["outgoing"], r["outer_src"], r["outer_dst"], r["inner_src"], r["inner_dst"])
-        if shape == (True, gnb, upf, ue, endpoint) and r["inner_dport"] == 9000 and r["inner_sport"] == phone_start["sport"]:
+        ports = (r["inner_sport"], r["inner_dport"])
+        if shape == (True, GNB, UPF, ue, ENDPOINT) and ports == (phone_start["sport"], PORT):
             up[token] += 1
-        elif shape == (False, upf, gnb, endpoint, ue) and r["inner_sport"] == 9000 and r["inner_dport"] == phone_start["sport"]:
+        elif shape == (False, UPF, GNB, ENDPOINT, ue) and ports == (PORT, phone_start["sport"]):
             down[token] += 1
         else:
-            report.path.append(f"capture: wrong direction or addresses for {token!r}")
+            report.path.append(f"E_SHAPE: wrong direction or addresses for {token!r}")
 
     t = meta["transitions"]
-    if not first < t["down_before"] <= t["down_after"] < t["up_before"] <= t["up_after"] < last:
-        report.evidence.append("tunnel transitions are not inside the send interval")
+    if not first < t["down_before"] or not t["up_after"] < last:
+        report.evidence.append("E_TRANSITION: tunnel commands are not inside the send interval")
 
-    def phase(planned):
-        if planned < t["down_before"] - GUARD:
+    def phase(when):
+        if when < t["down_before"] - GUARD:
             return "base"
-        if t["down_after"] + GUARD < planned < t["up_before"] - GUARD:
+        if t["down_after"] + GUARD < when < t["up_before"] - GUARD:
             return "cut"
-        if planned > t["up_after"] + GUARD:
+        if when > t["up_after"] + GUARD:
             return "restored"
         return "transition"
 
     totals = {name: Counter() for name in ("base", "cut", "restored", "transition")}
     for token, row in phone.items():
+        # A slot planned on one side of a boundary and sent on the other is not judged.
         name = phase(row["planned"])
+        if phase(row["mono"]) != name:
+            name = "transition"
         lags = phone_rx.get(token, [])
         got = received.get(token, [])
-        totals[name].update(slots=1, echoed=bool(lags), endpoint=bool(got), uplink=up[token] > 0, downlink=down[token] > 0)
-        if len(lags) > 1 or len(got) > 1 or up[token] > 1 or down[token] > 1:
-            report.path.append(f"{name}: duplicate observation of {token!r}")
+        totals[name].update(slots=1, echoed=bool(lags), ontime=bool(lags) and lags[0] <= DEADLINE,
+                            endpoint=bool(got), uplink=up[token] > 0, downlink=down[token] > 0)
+        if len(lags) > 1 or len(got) > 1:
+            report.path.append(f"E_DUPLICATE: {name}: {token!r} delivered more than once")
+        if up[token] > 1 or down[token] > 1:
+            report.path.append(f"E_DUPLICATE_N3: {name}: {token!r} seen more than once on N3")
         if got and got[0] != (ue, phone_start["sport"]):
-            report.path.append(f"{name}: endpoint saw the wrong source for {token!r}")
+            report.path.append(f"E_SOURCE: {name}: endpoint saw the wrong source for {token!r}")
         if name in ("base", "restored"):
             if not lags or lags[0] > DEADLINE:
-                report.path.append(f"{name}: no timely echo for {token!r}")
+                report.path.append(f"E_ECHO: {name}: no timely echo for {token!r}")
             if not got:
-                report.path.append(f"{name}: endpoint did not receive {token!r}")
+                report.path.append(f"E_ENDPOINT: {name}: endpoint did not receive {token!r}")
             if not up[token] or not down[token]:
-                report.evidence.append(f"{name}: N3 observation missing for {token!r}")
+                report.evidence.append(f"E_N3_MISSING: {name}: N3 observation missing for {token!r}")
         elif name == "cut":
             if lags or got or down[token]:
-                report.path.append(f"cut: traffic got through for {token!r}")
+                report.path.append(f"E_LEAK: cut: traffic got through for {token!r}")
             if not up[token]:
-                report.evidence.append(f"cut: no N3 uplink observed for {token!r}")
+                report.evidence.append(f"E_N3_MISSING: cut: no N3 uplink observed for {token!r}")
     report.phases = {name: dict(count) for name, count in totals.items()}
     for name in ("base", "cut", "restored"):
         if totals[name]["slots"] < MIN_SLOTS:
-            report.evidence.append(f"{name}: only {totals[name]['slots']} slots, need {MIN_SLOTS}")
+            report.evidence.append(f"E_PHASE_SIZE: {name}: only {totals[name]['slots']} slots, need {MIN_SLOTS}")
 
-    wrows = list(witness.values())
-    if min(r["planned"] for r in wrows) > first or max(r["planned"] for r in wrows) < last:
-        report.evidence.append("witness: does not cover the whole phone interval")
+    wsent = [r["mono"] for r in witness.values()]
+    if min(wsent) > first or max(wsent) < last:
+        report.evidence.append("E_WITNESS_COVER: witness does not cover the whole phone interval")
     for token in witness:
         lags = witness_rx.get(token, [])
-        if len(lags) != 1 or lags[0] > DEADLINE or len(received.get(token, [])) != 1:
-            report.path.append(f"witness: endpoint path not healthy at {token!r}")
+        got = received.get(token, [])
+        if any(entry != (WITNESS, witness_start["sport"]) for entry in got):
+            report.evidence.append(f"E_WITNESS_SOURCE: receipt is not from the witness at {token!r}")
+        if len(got) > 1:
+            report.path.append(f"E_WITNESS_PATH: repeated delivery at {token!r}")
+        if len(lags) != 1 or lags[0] > DEADLINE or not got:
+            report.path.append(f"E_WITNESS_PATH: endpoint path not healthy at {token!r}")
+
+
+def validate(run):
+    report = Report()
+    try:
+        judge(run, report)
+    except Bad as exc:
+        report.evidence.append(str(exc))
+    except OSError:
+        report.evidence.append("E_IO: an input could not be read")
+    except Exception as exc:  # never let a validator bug look like a path failure
+        report.evidence.append(f"E_INTERNAL: {type(exc).__name__}")
     return report
+
+
+def save(run, report):
+    """Replace report.json atomically so an earlier PASS cannot survive."""
+    fd, name = tempfile.mkstemp(dir=run, prefix=".report-")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(report.as_dict(), handle, indent=1)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(name, run / "report.json")
 
 
 def corruption_check(run):
@@ -188,20 +394,27 @@ def corruption_check(run):
 
 
 def main(argv):
-    if argv[:1] == ["--corruption-check"]:
+    if len(argv) == 2 and argv[0] == "--corruption-check":
         return corruption_check(Path(argv[1]))
+    if len(argv) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
     run = Path(argv[0])
     report = validate(run)
     for name, count in report.phases.items():
-        print(f"{name:<10} " + " ".join(f"{k}={count.get(k, 0)}" for k in ("slots", "echoed", "endpoint", "uplink", "downlink")))
-    for kind in ("path", "evidence"):
+        print(f"{name:<10} " + " ".join(
+            f"{k}={count.get(k, 0)}" for k in ("slots", "echoed", "ontime", "endpoint", "uplink", "downlink")))
+    for kind in ("evidence", "path"):
         problems = getattr(report, kind)
         for line in problems[:10]:
             print(f"{kind} problem: {line}")
         if len(problems) > 10:
             print(f"{kind} problem: ... and {len(problems) - 10} more")
-    (run / "report.json").write_text(json.dumps(
-        {"verdict": report.verdict(), "phases": report.phases, "path": report.path, "evidence": report.evidence}, indent=1))
+    try:
+        save(run, report)
+    except OSError:
+        print("E_REPORT_IO: report.json could not be written", file=sys.stderr)
+        return 2
     print(f"VERDICT: {report.verdict()}")
     return {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}[report.verdict()]
 

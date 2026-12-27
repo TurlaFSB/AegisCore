@@ -38,7 +38,7 @@ All networks except n6 are `internal`. n6 cannot be: Docker then drops packets c
 
 The witness (on n6) and the phone each send one numbered probe every 100 ms, without waiting for replies. After about 8 s the UPF tunnel device is taken down for about 8 s, then restored. Capture runs at the gNB and records GTP-U in both directions.
 
-`validate.py` then reads only the saved records. Probes within 0.5 s of a tunnel command are kept but not judged. Each other phase needs at least 50.
+`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, and unbroken capture health. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or planned and sent on different sides of that margin, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
 
 | Phase | Required for every probe |
 |---|---|
@@ -46,9 +46,9 @@ The witness (on n6) and the phone each send one numbered probe every 100 ms, wit
 | cut | one uplink G-PDU; no echo, no endpoint receipt, no downlink |
 | witness, whole run | one echo within 1 s and one endpoint receipt |
 
-It also requires a complete slot list, no local send errors or skipped slots, 99th percentile send lateness of 20 ms or less, and a capture that covers the whole interval with no dropped or unreadable packets. After a PASS the script changes one captured probe number in a copy of the records; the check must reject that copy.
+It also requires no local send errors or skipped slots, 99th percentile send lateness of 20 ms or less, and a capture that reports at least every 1.5 s with no dropped or unreadable packets. After a PASS the script changes one captured probe number in a copy of the records; the check must reject that copy.
 
-Exit status 0 is PASS, 1 is FAIL (the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict and the teardown separately.
+Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict and the teardown separately.
 
 ## Evidence
 
