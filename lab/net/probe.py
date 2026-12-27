@@ -147,6 +147,8 @@ def capture(address):
         if outer is None or outer["dport"] != 2152 or outer["payload"][1:2] != b"\xff":
             continue
         body = gtpu_payload(outer["payload"])
+        if body and (body[0] >> 4 == 6 or (body[0] >> 4 == 4 and len(body) >= 20 and body[9] != 17)):
+            continue  # other tunnel traffic (IPv6, ICMP, TCP) is readable and is not a probe
         inner = udp_packet(body) if body is not None else None
         if inner is None:
             unparsed += 1
