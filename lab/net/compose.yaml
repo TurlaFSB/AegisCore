@@ -82,7 +82,7 @@ services:
       n4: {ipv4_address: 10.100.3.4}
   upf:
     <<: *nf
-    command: [/bin/sh, -ec, 'ip tuntap add name ogstun mode tun; ip addr add 10.45.0.1/16 dev ogstun; ip link set ogstun up; if [ -n "$$(ip route show default)" ]; then ip route del default; fi; test -z "$$(ip route show default)"; exec open5gs-upfd -c /etc/aegis/upf.yaml']
+    command: [/bin/sh, -ec, 'ip tuntap add name ogstun mode tun; ip addr add 10.45.0.1/16 dev ogstun; ip link set ogstun up; before=$$(ip route show default); if [ -n "$$before" ]; then ip route del default; fi; after=$$(ip route show default); test -z "$$after"; exec open5gs-upfd -c /etc/aegis/upf.yaml']
     volumes: ['./config/upf.yaml:/etc/aegis/upf.yaml:ro']
     networks:
       n4: {ipv4_address: 10.100.3.7}
@@ -129,7 +129,7 @@ services:
     labels: {aegis.lab: net}
     network_mode: service:endpoint
     cap_add: [NET_ADMIN]
-    command: [/bin/sh, -ec, 'ip route replace 10.45.0.0/16 via 10.100.5.7; if [ -n "$$(ip route show default)" ]; then ip route del default; fi; test -z "$$(ip route show default)"; exec sleep infinity']
+    command: [/bin/sh, -ec, 'ip route replace 10.45.0.0/16 via 10.100.5.7; before=$$(ip route show default); if [ -n "$$before" ]; then ip route del default; fi; after=$$(ip route show default); test -z "$$after"; exec sleep infinity']
   witness:
     image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     pull_policy: never
@@ -143,7 +143,7 @@ services:
     labels: {aegis.lab: net}
     network_mode: service:witness
     cap_add: [NET_ADMIN]
-    command: [/bin/sh, -ec, 'if [ -n "$$(ip route show default)" ]; then ip route del default; fi; test -z "$$(ip route show default)"; exec sleep infinity']
+    command: [/bin/sh, -ec, 'before=$$(ip route show default); if [ -n "$$before" ]; then ip route del default; fi; after=$$(ip route show default); test -z "$$after"; exec sleep infinity']
   capture:
     image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     pull_policy: never

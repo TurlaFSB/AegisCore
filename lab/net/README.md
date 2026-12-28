@@ -32,7 +32,7 @@ phone (uesimtun0) -> UE -> gNB ==N3 GTP-U==> UPF (ogstun) -> endpoint
 
 The phone pool is 10.45.0.0/16. There is no NAT: the endpoint routes that pool through the UPF, so it logs the phone's own address.
 
-All networks except n6 are `internal`. n6 cannot be: Docker then drops packets carrying phone addresses. Instead the UPF, endpoint and witness have their default route removed, and each refuses to start if removal fails. Before any probe the script checks all three: no IPv4 or IPv6 default route, a documentation address unreachable, and the phone's address routed through ogstun at the UPF and back through the UPF at the endpoint. Any check that fails or cannot run stops the lab (`tests/test_isolation.py`). This removes the route out, not the bridge: the host's address on n6 stays reachable, and a process with `NET_ADMIN` could add a route again.
+All networks except n6 are `internal`. n6 cannot be: Docker then drops packets carrying phone addresses. Instead the UPF, endpoint and witness have their default route removed, and each refuses to start if removal fails. Before any probe the script checks all three: no IPv4 or IPv6 default route, a documentation address unreachable, and the phone's address routed through ogstun at the UPF and back through the UPF at the endpoint. Any check that fails or cannot run stops the lab (`tests/test_isolation.py`). These are spot checks of the default routes, one address and the phone's two routes; they do not prove that no other route out exists. Removing the default route leaves the bridge: the host's address on n6 stays reachable, and a process with `NET_ADMIN` could add a route again.
 
 ## What one run does
 
@@ -48,7 +48,7 @@ The witness (on n6) and the phone each send one numbered probe every 100 ms, wit
 
 It also requires no local send errors or skipped slots, 99th percentile send lateness of 20 ms or less, and a capture that reports at least every 1.5 s with no dropped or unreadable packets. After a PASS the script changes one captured probe number in a copy of the records; the check must reject that copy.
 
-Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict, whether the container list and service logs were saved, and the teardown separately. A run with unsaved logs is INCONCLUSIVE.
+Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict, whether the container list and service logs were saved, and the teardown separately. A run with unsaved logs, an interrupted run, a validator result without its matching report, or a failed self-check is INCONCLUSIVE, never PASS or FAIL.
 
 ## Evidence
 

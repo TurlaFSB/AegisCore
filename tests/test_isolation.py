@@ -31,17 +31,23 @@ case $1 in
         service=$3; shift 3
         case "$*" in
             "ip -4 -o addr show dev uesimtun0") echo "5: uesimtun0 inet 10.45.0.2/32 scope global" ;;
-            "ip -4 route show default") [[ $case_name == "default4_$service" ]] && echo "default via 10.100.5.1" ;;
+            "ip -4 route show default")
+                [[ $case_name == noisy ]] && echo "WARNING: variable not set" >&2
+                [[ $case_name == "default4_$service" ]] && echo "default via 10.100.5.1" ;;
             "ip -6 route show default") [[ $case_name == "default6_$service" ]] && echo "default via fe80::1" ;;
             "ip -4 route get 192.0.2.1")
                 [[ $case_name == "outside_$service" ]] && { echo "192.0.2.1 via 10.100.5.1 dev eth0"; exit 0; }
-                [[ $case_name == "broken_$service" ]] && { echo "exec failed"; exit 126; }
-                echo "RTNETLINK answers: Network is unreachable"; exit 2 ;;
+                [[ $case_name == "broken_$service" ]] && { echo "exec failed: daemon unreachable" >&2; exit 126; }
+                [[ $case_name == "other_error_$service" ]] && { echo "unreachable executable" >&2; exit 2; }
+                echo "RTNETLINK answers: Network is unreachable" >&2; exit 2 ;;
             "ip -4 route get 10.45.0.2")
                 if [[ $service == upf ]]; then
-                    [[ $case_name == wrong_tunnel ]] && echo "10.45.0.2 dev eth0 " || echo "10.45.0.2 dev ogstun src 10.45.0.1"
+                    if [[ $case_name == wrong_tunnel ]]; then echo "10.45.0.2 dev eth0"
+                    elif [[ $case_name == last_field ]]; then echo "10.45.0.2 dev ogstun"
+                    else echo "10.45.0.2 dev ogstun src 10.45.0.1"; fi
                 else
-                    [[ $case_name == wrong_return ]] && echo "10.45.0.2 via 10.100.5.1 dev eth0" || echo "10.45.0.2 via 10.100.5.7 dev eth0"
+                    [[ $case_name == misleading ]] && echo "expected 10.45.0.2 via 10.100.5.7 dev eth0" >&2
+                    [[ $case_name == wrong_return || $case_name == misleading ]] && echo "10.45.0.2 via 10.100.5.1 dev eth0" || echo "10.45.0.2 via 10.100.5.7 dev eth0"
                 fi ;;
             *mongosh*) echo "subscribers: 1" ;;
             *probe.py*) echo '{"event": "start"}'; exit 1 ;;
@@ -55,6 +61,8 @@ STOPS = {
     "default6_endpoint-route": "endpoint-route still has a default route",
     "outside_upf": "upf can route outside the lab",
     "broken_witness-route": "cannot check outside routing in witness-route",
+    "other_error_upf": "cannot check outside routing in upf",
+    "misleading": "wrong route back to the phone",
     "wrong_return": "wrong route back to the phone",
     "wrong_tunnel": "does not send the phone's traffic into ogstun",
 }
@@ -87,9 +95,12 @@ class Isolation(unittest.TestCase):
                 self.assertNotIn("== probes", result.stdout)
 
     def test_good_routes_reach_the_probes(self):
-        result = self.run_lab("good")
-        self.assertIn("== probes", result.stdout, result.stderr)
-        self.assertIn("evidence=ok", result.stdout)
+        for case in ("good", "noisy", "last_field"):
+            with self.subTest(case):
+                result = self.run_lab(case)
+                self.assertIn("== probes", result.stdout, result.stderr)
+                # The fake sender fails, so this run never completes.
+                self.assertIn("evidence=incomplete", result.stdout)
 
     def test_unsaved_logs_are_reported(self):
         result = self.run_lab("no_logs")

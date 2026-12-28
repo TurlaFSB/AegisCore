@@ -50,16 +50,19 @@ for image in "$OPEN5GS_IMAGE" "$UERANSIM_IMAGE" \
     esac
 done
 
-verdict=""
+verdict="" complete=0
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
     local status=$? cleanup=kept evidence=ok left
     set +e
+    trap '' INT TERM HUP
     [[ -n $verdict ]] || status=2
     dc ps -a >"$run/ps.txt" 2>&1 || evidence=incomplete
     dc logs --no-color --timestamps >"$run/services.log" 2>&1 || evidence=incomplete
+    [[ $evidence == ok ]] || echo "WARNING: container list or service logs not saved"
+    # A run that was stopped or interrupted keeps no PASS or FAIL.
+    ((complete)) || evidence=incomplete
     if [[ $evidence != ok ]]; then
-        echo "WARNING: container list or service logs not saved"
         [[ -z $verdict ]] || verdict=INCONCLUSIVE
         status=2
     fi
@@ -73,6 +76,7 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
+trap 'exit 2' INT TERM HUP
 
 # wait_for SECONDS DESCRIPTION COMMAND...
 wait_for() {
@@ -113,21 +117,34 @@ wait_for 90 "the phone's data session" address
 echo "phone address: $ue_ip"
 
 say "isolation and routes"
-# inside SERVICE COMMAND...: run ip in that namespace; a failed command is never "no route".
-inside() { dc exec -T "$@" 2>&1; }
+# inside SERVICE COMMAND...: run ip in that namespace, keeping status (rc), answer
+# (out) and diagnostics (err) apart. A failed command is never "no route".
+inside() {
+    rc=0
+    out=$(dc exec -T "$@" 2>"$run/inside.err") || rc=$?
+    err=$(<"$run/inside.err")
+}
 for service in upf endpoint-route witness-route; do
     for family in -4 -6; do
-        default=$(inside "$service" ip "$family" route show default) || die "cannot read the routes of $service"
-        [[ -z $default ]] || die "$service still has a default route: $default"
+        inside "$service" ip "$family" route show default
+        ((rc == 0)) || die "cannot read the routes of $service: $err"
+        [[ -z $out ]] || die "$service still has a default route: $out"
     done
     # A documentation address: a lookup only, no packet is sent.
-    if outside=$(inside "$service" ip -4 route get 192.0.2.1); then die "$service can route outside the lab: $outside"; fi
-    [[ $outside == *unreachable* ]] || die "cannot check outside routing in $service: $outside"
+    inside "$service" ip -4 route get 192.0.2.1
+    ((rc != 0)) || die "$service can route outside the lab: $out"
+    { ((rc == 2)) && [[ -z $out ]] && grep -qx 'RTNETLINK answers: Network is unreachable' <<<"$err"; } ||
+        die "cannot check outside routing in $service (status $rc): $out $err"
 done
-back=$(inside endpoint-route ip -4 route get "$ue_ip") || die "the endpoint cannot look up the phone: $back"
-[[ $back == *"via 10.100.5.7 "* ]] || die "the endpoint has the wrong route back to the phone: $back"
-down=$(inside upf ip -4 route get "$ue_ip") || die "the UPF cannot look up the phone: $down"
-[[ $down == *"dev ogstun "* ]] || die "the UPF does not send the phone's traffic into ogstun: $down"
+# The spaces around a route let the last field match like any other.
+inside endpoint-route ip -4 route get "$ue_ip"
+((rc == 0)) || die "the endpoint cannot look up the phone: $err"
+back=" ${out%%$'\n'*} "
+[[ $back == " $ue_ip "* && $back == *" via 10.100.5.7 "* ]] || die "the endpoint has the wrong route back to the phone: $out"
+inside upf ip -4 route get "$ue_ip"
+((rc == 0)) || die "the UPF cannot look up the phone: $err"
+down=" ${out%%$'\n'*} "
+[[ $down == " $ue_ip "* && $down == *" dev ogstun "* ]] || die "the UPF does not send the phone's traffic into ogstun: $out"
 {
     for service in ue upf endpoint-route witness-route; do
         echo "## $service"
@@ -175,8 +192,11 @@ result=0
 # Not piped: a failed write must not read as a path failure.
 python3 -I "$here/validate.py" "$run" >"$run/verdict.txt" || result=$?
 cat "$run/verdict.txt"
-case $result in 0) verdict=PASS ;; 1) verdict=FAIL ;; *) verdict=INCONCLUSIVE result=2 ;; esac
+# A crashed validator also exits 1, so PASS and FAIL need the matching report.
+reported=$(jq -r .verdict "$run/report.json") || reported=none
+case $result:$reported in 0:PASS) verdict=PASS ;; 1:FAIL) verdict=FAIL ;; *) verdict=INCONCLUSIVE result=2 ;; esac
 if [[ $verdict == PASS ]] && ! python3 -I "$here/validate.py" --corruption-check "$run" | tee -a "$run/verdict.txt"; then
-    verdict=FAIL result=1
+    verdict=INCONCLUSIVE result=2
 fi
+complete=1
 exit "$result"
