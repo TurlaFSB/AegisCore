@@ -28,6 +28,7 @@ DEADLINE = 1.0         # an echo later than this does not count
 MIN_SLOTS = 50         # required in each judged phase
 MAX_P99_LATE = 0.020
 MAX_HEALTH_GAP = 1.5
+MAX_CLOCK_SHIFT = 0.5   # seconds the wall clock may move against the monotonic clock
 MAX_FILE, MAX_RECORD = 16 * 1024 * 1024, 32 * 1024
 EPSILON = 1e-6
 
@@ -238,6 +239,12 @@ def judge(run, report):
     report.run = meta["run"]
     data = {name: records(run, name, report.digests) for name in KINDS}
     ue = meta["ue_ip"]
+    # All containers share one kernel clock. UERANSIM times its radio link by the wall
+    # clock, so a jump can drop the link for reasons unrelated to the path under test.
+    offsets = [r["wall"] - r["mono"] for rows in data.values() for r in rows]
+    if offsets and max(offsets) - min(offsets) > MAX_CLOCK_SHIFT:
+        report.evidence.append(f"E_CLOCK: wall clock moved {max(offsets) - min(offsets):.1f} s "
+                               "against the monotonic clock")
     phone_ledger = ledger(report, data["sent-phone"], "phone", meta["run"], ue)
     witness_ledger = ledger(report, data["sent-witness"], "witness", meta["run"], WITNESS)
     if phone_ledger is None or witness_ledger is None:

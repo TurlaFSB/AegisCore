@@ -69,12 +69,15 @@ def damage(case, meta, data):
         w.clear()
     elif case == "real_drop":
         next(r for r in c if r["event"] == "health")["drops"] = 1
-    elif case == "late":
-        first_rx["mono"] = first_tx["mono"] + 1.2
-    elif case == "within_deadline":
-        first_rx["mono"] = first_tx["mono"] + 0.999
-    elif case == "past_deadline":
-        first_rx["mono"] = first_tx["mono"] + 1.001
+    elif case in ("late", "within_deadline", "past_deadline"):
+        lag = {"late": 1.2, "within_deadline": 0.999, "past_deadline": 1.001}[case]
+        first_rx.update(event("rx", first_tx["mono"] + lag))
+    elif case.startswith("clock_"):
+        step, since = {"clock_forward": (2.5, 120), "clock_back": (-1.04, 120),
+                       "clock_small": (0.3, 120), "clock_before_probes": (-2.5, 0)}[case]
+        for r in (c[:1] if case == "clock_before_probes" else p + w + e + c):
+            if r["mono"] >= since:
+                r["wall"] += step
     elif case == "hole":
         c[:] = [r for r in c if r["event"] != "health" or r["mono"] == 163]
     elif case == "no_counters":
@@ -125,7 +128,8 @@ def damage(case, meta, data):
 
 
 CASES = {
-    "clean": (0, None), "within_deadline": (0, None),
+    "clean": (0, None), "within_deadline": (0, None), "clock_small": (0, None),
+    "clock_forward": (2, "E_CLOCK"), "clock_back": (2, "E_CLOCK"), "clock_before_probes": (2, "E_CLOCK"),
     "late": (1, "E_ECHO"), "past_deadline": (1, "E_ECHO"), "duplicate": (1, "E_DUPLICATE_N3"),
     "wrong_peer": (1, "E_PEER"), "missing_rx": (1, "E_ECHO"),
     "swap": (2, "E_UNKNOWN_TOKEN"), "cut_error": (2, "E_PHONE_SEND"), "no_cut_tx": (2, "E_PHONE_SLOTS"),
