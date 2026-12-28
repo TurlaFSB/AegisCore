@@ -53,17 +53,22 @@ done
 verdict=""
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
-    local status=$? cleanup=kept left
+    local status=$? cleanup=kept evidence=ok left
     set +e
     [[ -n $verdict ]] || status=2
-    dc ps -a >"$run/ps.txt" 2>&1
-    dc logs --no-color --timestamps >"$run/services.log" 2>&1 || echo "WARNING: service logs not saved"
+    dc ps -a >"$run/ps.txt" 2>&1 || evidence=incomplete
+    dc logs --no-color --timestamps >"$run/services.log" 2>&1 || evidence=incomplete
+    if [[ $evidence != ok ]]; then
+        echo "WARNING: container list or service logs not saved"
+        [[ -z $verdict ]] || verdict=INCONCLUSIVE
+        status=2
+    fi
     if [[ ${KEEP:-0} != 1 ]]; then
         cleanup=failed
         dc down --volumes --remove-orphans >"$run/down.log" 2>&1 && left=$(leftovers) && [[ -z $left ]] && cleanup=ok
         [[ $cleanup == ok ]] || status=2
     fi
-    printf 'verdict=%s\ncleanup=%s\nexit=%s\n' "${verdict:-none}" "$cleanup" "$status" | tee "$run/summary.txt"
+    printf 'verdict=%s\nevidence=%s\ncleanup=%s\nexit=%s\n' "${verdict:-none}" "$evidence" "$cleanup" "$status" | tee "$run/summary.txt"
     echo "Evidence: $run"
     exit "$status"
 }
@@ -108,17 +113,27 @@ wait_for 90 "the phone's data session" address
 echo "phone address: $ue_ip"
 
 say "isolation and routes"
+# inside SERVICE COMMAND...: run ip in that namespace; a failed command is never "no route".
+inside() { dc exec -T "$@" 2>&1; }
 for service in upf endpoint-route witness-route; do
-    default=$(dc exec -T "$service" ip route show default) || die "cannot read the routes of $service"
-    [[ -z $default ]] || die "$service still has a default route: $default"
+    for family in -4 -6; do
+        default=$(inside "$service" ip "$family" route show default) || die "cannot read the routes of $service"
+        [[ -z $default ]] || die "$service still has a default route: $default"
+    done
+    # A documentation address: a lookup only, no packet is sent.
+    if outside=$(inside "$service" ip -4 route get 192.0.2.1); then die "$service can route outside the lab: $outside"; fi
+    [[ $outside == *unreachable* ]] || die "cannot check outside routing in $service: $outside"
 done
+back=$(inside endpoint-route ip -4 route get "$ue_ip") || die "the endpoint cannot look up the phone: $back"
+[[ $back == *"via 10.100.5.7 "* ]] || die "the endpoint has the wrong route back to the phone: $back"
+down=$(inside upf ip -4 route get "$ue_ip") || die "the UPF cannot look up the phone: $down"
+[[ $down == *"dev ogstun "* ]] || die "the UPF does not send the phone's traffic into ogstun: $down"
 {
     for service in ue upf endpoint-route witness-route; do
         echo "## $service"
         dc exec -T "$service" sh -c 'ip rule; ip route show table all; ip -o link'
     done
 } >"$run/routes.txt"
-grep -q 'via 10.100.5.7' "$run/routes.txt" || die "the endpoint has no route back to the phone"
 containers=$(dc ps --quiet) || die "cannot list the running containers"
 # shellcheck disable=SC2086 # one argument per container ID
 timeout 60 docker inspect --format '{{.Name}} {{.Image}} {{.State.StartedAt}}' $containers >"$run/containers.txt"
@@ -157,7 +172,9 @@ jq -n --arg run "$id" --arg ue "$ue_ip" \
 
 say "offline check"
 result=0
-python3 -I "$here/validate.py" "$run" | tee "$run/verdict.txt" || result=$?
+# Not piped: a failed write must not read as a path failure.
+python3 -I "$here/validate.py" "$run" >"$run/verdict.txt" || result=$?
+cat "$run/verdict.txt"
 case $result in 0) verdict=PASS ;; 1) verdict=FAIL ;; *) verdict=INCONCLUSIVE result=2 ;; esac
 if [[ $verdict == PASS ]] && ! python3 -I "$here/validate.py" --corruption-check "$run" | tee -a "$run/verdict.txt"; then
     verdict=FAIL result=1

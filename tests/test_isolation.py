@@ -1,0 +1,101 @@
+"""lab.sh must stop before any probe when isolation cannot be shown. A fake docker
+stands in for the lab, so nothing is started and no packet is sent.
+
+    python3 -m unittest discover -s tests -p test_isolation.py -v
+"""
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+NET = Path(__file__).resolve().parent.parent / "lab" / "net"
+FAKE = r'''#!/usr/bin/env bash
+case_name=${FAKE_CASE:-good}
+if [[ "$1 $2" == "image inspect" ]]; then
+    case ${!#} in
+        *open5gs*) echo sha256:d7b449170581331c930ce517f7206ed5f5038e93ee11c34ba47b20ef9eb67a4d ;;
+        *) echo sha256:79f6a9c9598f3cd36a02a232b8eb671071c00d7e6b0536ab409f8d0967950cd4 ;;
+    esac
+    exit
+fi
+[[ $1 == compose ]] || exit 0
+shift 5
+case $1 in
+    logs)
+        [[ $case_name == no_logs && $* == *--timestamps* ]] && exit 1
+        echo 'PFCP associated NG Setup procedure is successful "event": "ready"' ;;
+    ps) echo c1 ;;
+    exec)
+        service=$3; shift 3
+        case "$*" in
+            "ip -4 -o addr show dev uesimtun0") echo "5: uesimtun0 inet 10.45.0.2/32 scope global" ;;
+            "ip -4 route show default") [[ $case_name == "default4_$service" ]] && echo "default via 10.100.5.1" ;;
+            "ip -6 route show default") [[ $case_name == "default6_$service" ]] && echo "default via fe80::1" ;;
+            "ip -4 route get 192.0.2.1")
+                [[ $case_name == "outside_$service" ]] && { echo "192.0.2.1 via 10.100.5.1 dev eth0"; exit 0; }
+                [[ $case_name == "broken_$service" ]] && { echo "exec failed"; exit 126; }
+                echo "RTNETLINK answers: Network is unreachable"; exit 2 ;;
+            "ip -4 route get 10.45.0.2")
+                if [[ $service == upf ]]; then
+                    [[ $case_name == wrong_tunnel ]] && echo "10.45.0.2 dev eth0 " || echo "10.45.0.2 dev ogstun src 10.45.0.1"
+                else
+                    [[ $case_name == wrong_return ]] && echo "10.45.0.2 via 10.100.5.1 dev eth0" || echo "10.45.0.2 via 10.100.5.7 dev eth0"
+                fi ;;
+            *mongosh*) echo "subscribers: 1" ;;
+            *probe.py*) echo '{"event": "start"}'; exit 1 ;;
+        esac
+        exit 0 ;;
+esac
+'''
+STOPS = {
+    "default4_upf": "upf still has a default route",
+    "default4_witness-route": "witness-route still has a default route",
+    "default6_endpoint-route": "endpoint-route still has a default route",
+    "outside_upf": "upf can route outside the lab",
+    "broken_witness-route": "cannot check outside routing in witness-route",
+    "wrong_return": "wrong route back to the phone",
+    "wrong_tunnel": "does not send the phone's traffic into ogstun",
+}
+
+
+class Isolation(unittest.TestCase):
+    def run_lab(self, case):
+        with tempfile.TemporaryDirectory() as tmp:
+            net = Path(tmp) / "lab" / "net"
+            shutil.copytree(NET, net, ignore=shutil.ignore_patterns("runs", "__pycache__"))
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@localhost",
+                            "commit", "-q", "--allow-empty", "-m", "t"], check=True)
+            fake = Path(tmp) / "bin" / "docker"
+            fake.parent.mkdir()
+            fake.write_text(FAKE)
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f"{fake.parent}:{os.environ['PATH']}", FAKE_CASE=case,
+                       AEGIS_ALLOW_DIRTY="1")
+            env.pop("KEEP", None)
+            return subprocess.run(["bash", str(net / "lab.sh")], env=env, capture_output=True,
+                                  text=True, timeout=120)
+
+    def test_stops_before_probes(self):
+        for case, message in STOPS.items():
+            with self.subTest(case):
+                result = self.run_lab(case)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("== probes", result.stdout)
+
+    def test_good_routes_reach_the_probes(self):
+        result = self.run_lab("good")
+        self.assertIn("== probes", result.stdout, result.stderr)
+        self.assertIn("evidence=ok", result.stdout)
+
+    def test_unsaved_logs_are_reported(self):
+        result = self.run_lab("no_logs")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("evidence=incomplete", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
