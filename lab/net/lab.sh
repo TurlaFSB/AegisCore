@@ -55,11 +55,18 @@ verdict="" complete=0
 finish() {
     local status=$? cleanup=kept evidence=ok left
     set +e
-    trap '' INT TERM HUP
+    # Note a signal while evidence is saved; ignore it during the teardown.
+    local interrupted=0
+    trap 'interrupted=1' INT TERM HUP
     [[ -n $verdict ]] || status=2
     dc ps -a >"$run/ps.txt" 2>&1 || evidence=incomplete
     dc logs --no-color --timestamps >"$run/services.log" 2>&1 || evidence=incomplete
     [[ $evidence == ok ]] || echo "WARNING: container list or service logs not saved"
+    trap '' INT TERM HUP
+    if ((interrupted)); then
+        echo "WARNING: interrupted while saving evidence"
+        evidence=incomplete
+    fi
     # A run that was stopped or interrupted keeps no PASS or FAIL.
     ((complete)) || evidence=incomplete
     if [[ $evidence != ok ]]; then
@@ -91,10 +98,11 @@ wait_for() {
 logged() { grep -qE "$2" < <(dc logs --no-color "$1" 2>/dev/null); }
 # Monotonic seconds from the Docker VM kernel, shared by every container.
 clock() { dc exec -T witness python -c 'import time; print(time.monotonic())'; }
-# events SERVICE FILE: keep the JSON records of a service log.
+# events SERVICE FILE: save the records a service wrote to its log.
 events() {
-    dc logs --no-color --no-log-prefix "$1" >"$run/$1.log" || die "cannot read the $1 log"
-    grep '^{' "$run/$1.log" >"$run/$2" || die "$1 produced no records"
+    # Every line goes to the validator, which rejects what it cannot read.
+    dc logs --no-color --no-log-prefix "$1" >"$run/$2" || die "cannot read the $1 log"
+    [[ -s $run/$2 ]] || die "$1 produced no records"
 }
 
 say "core"
@@ -123,6 +131,8 @@ inside() {
     rc=0
     out=$(dc exec -T "$@" 2>"$run/inside.err") || rc=$?
     err=$(<"$run/inside.err")
+    # ip can return success with a partial list; it only says so on stderr.
+    [[ $err != *"may be inconsistent"* ]] || die "cannot trust the routes read for $1: $err"
 }
 for service in upf endpoint-route witness-route; do
     for family in -4 -6; do
@@ -148,7 +158,7 @@ down=" ${out%%$'\n'*} "
 {
     for service in ue upf endpoint-route witness-route; do
         echo "## $service"
-        dc exec -T "$service" sh -c 'ip rule; ip route show table all; ip -o link'
+        dc exec -T "$service" sh -c 'ip rule && ip route show table all && ip -o link'
     done
 } >"$run/routes.txt"
 containers=$(dc ps --quiet) || die "cannot list the running containers"

@@ -26,13 +26,15 @@ case $1 in
     logs)
         [[ $case_name == no_logs && $* == *--timestamps* ]] && exit 1
         echo 'PFCP associated NG Setup procedure is successful "event": "ready"' ;;
-    ps) echo c1 ;;
+    ps) [[ $case_name == signal_at_save && $* == *-a* ]] && kill -TERM "$(ps -o ppid= -p "$PPID" | tr -d " ")"
+        echo c1 ;;
     exec)
         service=$3; shift 3
         case "$*" in
             "ip -4 -o addr show dev uesimtun0") echo "5: uesimtun0 inet 10.45.0.2/32 scope global" ;;
             "ip -4 route show default")
                 [[ $case_name == noisy ]] && echo "WARNING: variable not set" >&2
+                [[ $case_name == "partial_$service" ]] && echo "Dump was interrupted and may be inconsistent." >&2
                 [[ $case_name == "default4_$service" ]] && echo "default via 10.100.5.1" ;;
             "ip -6 route show default") [[ $case_name == "default6_$service" ]] && echo "default via fe80::1" ;;
             "ip -4 route get 192.0.2.1")
@@ -49,6 +51,7 @@ case $1 in
                     [[ $case_name == misleading ]] && echo "expected 10.45.0.2 via 10.100.5.7 dev eth0" >&2
                     [[ $case_name == wrong_return || $case_name == misleading ]] && echo "10.45.0.2 via 10.100.5.1 dev eth0" || echo "10.45.0.2 via 10.100.5.7 dev eth0"
                 fi ;;
+            "sh -c "*) [[ $case_name == inventory_fails ]] && exec bash -c 'ip() { [[ $1 != route ]]; }; eval "$0"' "${!#}" ;;
             *mongosh*) echo "subscribers: 1" ;;
             *probe.py*) echo '{"event": "start"}'; exit 1 ;;
         esac
@@ -59,6 +62,7 @@ STOPS = {
     "default4_upf": "upf still has a default route",
     "default4_witness-route": "witness-route still has a default route",
     "default6_endpoint-route": "endpoint-route still has a default route",
+    "partial_upf": "cannot trust the routes read for upf",
     "outside_upf": "upf can route outside the lab",
     "broken_witness-route": "cannot check outside routing in witness-route",
     "other_error_upf": "cannot check outside routing in upf",
@@ -101,6 +105,27 @@ class Isolation(unittest.TestCase):
                 self.assertIn("== probes", result.stdout, result.stderr)
                 # The fake sender fails, so this run never completes.
                 self.assertIn("evidence=incomplete", result.stdout)
+
+    def test_a_failed_route_listing_is_not_hidden(self):
+        result = self.run_lab("inventory_fails")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("== probes", result.stdout)
+
+    def test_signal_while_saving_evidence_is_noted(self):
+        result = self.run_lab("signal_at_save")
+        self.assertIn("interrupted while saving evidence", result.stdout, result.stderr)
+        self.assertIn("evidence=incomplete", result.stdout)
+        self.assertIn("cleanup=ok", result.stdout)
+
+    def test_no_log_line_is_dropped(self):
+        source = (NET / "lab.sh").read_text()
+        function = source[source.index("events() {"):]
+        function = function[:function.index("\n}\n") + 3]
+        lines = '{"a": 1}\n  {"a": 1}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            script = f'run={tmp}; dc() {{ printf %s \'{lines}\'; }}; die() {{ exit 2; }}\n{function}events capture out'
+            subprocess.run(["bash", "-c", script], check=True, timeout=30)
+            self.assertEqual((Path(tmp) / "out").read_text(), lines)
 
     def test_unsaved_logs_are_reported(self):
         result = self.run_lab("no_logs")
