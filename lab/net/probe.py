@@ -64,7 +64,9 @@ def send(dest, run, stream, ifname, slots):
     for seq in range(slots):
         planned = start + seq * INTERVAL
         receive_until(planned)
-        token, now = f"aegis {run} {stream} {seq}", time.monotonic()
+        token = f"aegis {run} {stream} {seq}"
+        # Both clocks are read together: a slow send must not look like a clock jump.
+        now, wall = time.monotonic(), time.time()
         status, error = "sent", None
         if now - planned >= INTERVAL:
             status = "skipped"  # never send catch-up bursts
@@ -73,7 +75,7 @@ def send(dest, run, stream, ifname, slots):
                 s.sendto(token.encode(), (dest, PORT))
             except OSError as exc:
                 status, error = "error", str(exc)
-        emit("tx", token=token, seq=seq, planned=planned, mono=now, status=status, error=error)
+        emit("tx", token=token, seq=seq, planned=planned, mono=now, wall=wall, status=status, error=error)
     receive_until(start + slots * INTERVAL + DRAIN)
     emit("end")
 

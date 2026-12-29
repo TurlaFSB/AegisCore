@@ -38,7 +38,7 @@ All networks except n6 are `internal`. n6 cannot be: Docker then drops packets c
 
 The witness (on n6) and the phone each send one numbered probe every 100 ms, without waiting for replies. After about 8 s the UPF tunnel device is taken down for about 8 s, then restored. Capture runs at the gNB and records GTP-U in both directions.
 
-`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, unbroken capture health, and a wall clock that stays within 0.5 s of its starting relation to the monotonic clock. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or planned and sent on different sides of that margin, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
+`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, unbroken capture health, and wall minus monotonic time that varies by at most 0.5 s across all records. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or planned and sent on different sides of that margin, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
 
 | Phase | Required for every probe |
 |---|---|

@@ -243,8 +243,7 @@ def judge(run, report):
     # clock, so a jump can drop the link for reasons unrelated to the path under test.
     offsets = [r["wall"] - r["mono"] for rows in data.values() for r in rows]
     if offsets and max(offsets) - min(offsets) > MAX_CLOCK_SHIFT:
-        report.evidence.append(f"E_CLOCK: wall clock moved {max(offsets) - min(offsets):.1f} s "
-                               "against the monotonic clock")
+        report.evidence.append(f"E_CLOCK: wall minus monotonic time varied by {max(offsets) - min(offsets):.3f} s")
     phone_ledger = ledger(report, data["sent-phone"], "phone", meta["run"], ue)
     witness_ledger = ledger(report, data["sent-witness"], "witness", meta["run"], WITNESS)
     if phone_ledger is None or witness_ledger is None:
