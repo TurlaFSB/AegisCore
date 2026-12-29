@@ -35,7 +35,7 @@ def clean():
         for i in range(slots):
             t = start + i * 0.1
             token = f"aegis {RUN} {name} {i}"
-            rows.append(event("tx", t + 0.001, token=token, seq=i, planned=t, status="sent", error=None))
+            rows.append(event("tx", t + 0.001, token=token, seq=i, planned=t, done=t + 0.0011, status="sent", error=None))
             through = name == "witness" or not 110.1 <= t < 118.3
             if through:
                 endpoint.append(event("received", t + 0.004, token=token, src=src, sport=port))
@@ -94,6 +94,20 @@ def damage(case, meta, data):
         next(r for r in e if " witness " in r.get("token", "")).update(src=UE, sport=7)
     elif case == "negative_rtt":
         first_rx["mono"] = 101
+    elif case in ("stalled_send", "slow_send"):
+        last = next(r for r in p if r.get("seq") == 449)
+        last["done"] = last["planned"] + (0.6 if case == "stalled_send" else 0.05)
+    elif case == "ambiguous_reply":
+        first_tx["done"] = first_tx["mono"] + 0.015
+        first_rx.update(event("rx", first_tx["mono"] + 1.01))
+    elif case in ("lost_receipt", "lost_witness", "cut_edge_receipt", "bad_time"):
+        end = {"lost_witness": " witness 0", "cut_edge_receipt": " phone 79"}.get(case, " phone 0")
+        receipt = next(r for r in e if r.get("token", "").endswith(end))
+        if case == "bad_time":
+            receipt.update(event("received", 170))
+            e.sort(key=lambda r: r["mono"])
+        else:
+            e.remove(receipt)
     elif case == "time_shift":
         cut["mono"] = 121
     elif case == "grid":
@@ -141,7 +155,9 @@ CASES = {
     "no_capture": (2, "E_MISSING"), "early_end": (2, "E_PHONE_BOUNDS"),
     "stale_ready": (2, "E_CAPTURE_READY"), "sparse": (2, "E_WITNESS_SLOTS"), "bool_seq": (2, "E_FIELDS"),
     "endpoint_token": (2, "E_UNKNOWN_TOKEN"), "bad_meta": (2, "E_META"),
-    "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
+    "stalled_send": (2, "E_PHONE_LATE"), "slow_send": (0, None), "ambiguous_reply": (2, "E_SEND_TIMING"),
+    "lost_receipt": (2, "E_RECEIPT"), "lost_witness": (2, "E_RECEIPT"), "cut_edge_receipt": (2, "E_RECEIPT"),
+    "bad_time": (2, "E_RECEIPT"), "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
 }
 
 

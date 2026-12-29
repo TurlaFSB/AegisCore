@@ -35,7 +35,7 @@ EPSILON = 1e-6
 NUMBER, TEXT, COUNT, FLAG, MAYBE_TEXT = "number", "text", "count", "flag", "maybe text"
 PROBE = {
     "start": {"stream": TEXT, "src": TEXT, "sport": COUNT, "slots": COUNT, "ifindex": COUNT},
-    "tx": {"token": TEXT, "seq": COUNT, "planned": NUMBER, "status": TEXT, "error": MAYBE_TEXT},
+    "tx": {"token": TEXT, "seq": COUNT, "planned": NUMBER, "done": NUMBER, "status": TEXT, "error": MAYBE_TEXT},
     "rx": {"token": TEXT, "peer": TEXT, "peer_port": COUNT},
     "end": {},
 }
@@ -187,9 +187,9 @@ def ledger(report, rows, stream, run_id, source):
         problem(f"E_{code}_GRID: first slot does not follow the start record")
     if any(abs(r["planned"] - first - r["seq"] * INTERVAL) > EPSILON for r in tx):
         problem(f"E_{code}_GRID: slots are not on the 100 ms grid")
-    late = [r["mono"] - r["planned"] for r in tx]
-    if any(not -EPSILON <= value < INTERVAL for value in late):
-        problem(f"E_{code}_LATE: a send time is before its slot or a whole slot late")
+    late = [r["done"] - r["planned"] for r in tx]
+    if any(r["mono"] < r["planned"] - EPSILON or r["done"] < r["mono"] for r in tx) or max(late) >= INTERVAL:
+        problem(f"E_{code}_LATE: a send started before its slot or ended a whole slot late")
     if sorted(late)[math.ceil(0.99 * len(late)) - 1] > MAX_P99_LATE:
         problem(f"E_{code}_LATE: p99 send lateness above {MAX_P99_LATE * 1000:.0f} ms")
     if any(b["mono"] < a["mono"] for a, b in zip(tx, tx[1:])) or tx[0]["mono"] < start["mono"]:
@@ -212,8 +212,18 @@ def echoes(report, rows, sent, end):
         elif (r["peer"], r["peer_port"]) != (ENDPOINT, PORT):
             report.path.append(f"E_PEER: reply from wrong peer for {r['token']!r}")
         else:
+            if r["mono"] - row["mono"] > DEADLINE >= r["mono"] - row["done"]:
+                report.evidence.append(f"E_SEND_TIMING: cannot tell if the reply was on time for {r['token']!r}")
             found[r["token"]].append(r["mono"] - row["mono"])
     return found
+
+
+def check_receipts(report, sent, replies, arrived):
+    """An echo needs an endpoint receipt between its send and its reply."""
+    for token, lags in replies.items():
+        sent_at = sent[token]["mono"]
+        if not any(sent_at <= when <= sent_at + lags[0] for when in arrived.get(token, [])):
+            report.evidence.append(f"E_RECEIPT: echo without a matching endpoint receipt for {token!r}")
 
 
 def check_capture_health(report, cap, first_send, last_send):
@@ -259,7 +269,7 @@ def judge(run, report):
     ready = [r for r in data["endpoint"] if r["event"] == "ready"]
     if len(ready) != 1 or ready[0]["mono"] > first_any:
         report.evidence.append("E_ENDPOINT_READY: need one endpoint ready record before traffic")
-    received = defaultdict(list)
+    received, arrived = defaultdict(list), defaultdict(list)
     for r in data["endpoint"]:
         if r["event"] != "received":
             continue
@@ -270,6 +280,9 @@ def judge(run, report):
             report.evidence.append(f"E_CAUSAL: endpoint receipt before the send of {r['token']!r}")
         else:
             received[r["token"]].append((r["src"], r["sport"]))
+            arrived[r["token"]].append(r["mono"])
+    check_receipts(report, phone, phone_rx, arrived)
+    check_receipts(report, witness, witness_rx, arrived)
 
     check_capture_health(report, data["capture"], first_any, last)
 

@@ -51,7 +51,9 @@ case $1 in
                     [[ $case_name == misleading ]] && echo "expected 10.45.0.2 via 10.100.5.7 dev eth0" >&2
                     [[ $case_name == wrong_return || $case_name == misleading ]] && echo "10.45.0.2 via 10.100.5.1 dev eth0" || echo "10.45.0.2 via 10.100.5.7 dev eth0"
                 fi ;;
-            "sh -c "*) [[ $case_name == inventory_fails ]] && exec bash -c 'ip() { [[ $1 != route ]]; }; eval "$0"' "${!#}" ;;
+            "sh -c "*) [[ $case_name == "list_partial_$service" ]] && echo "Dump was interrupted and may be inconsistent." >&2
+                [[ $case_name == "list_default_$service" ]] && echo "default via 10.100.5.1 dev eth0"
+                [[ $case_name == inventory_fails ]] && exec bash -c 'ip() { [[ $1 != route ]]; }; eval "$0"' "${!#}" ;;
             *mongosh*) echo "subscribers: 1" ;;
             *probe.py*) echo '{"event": "start"}'; exit 1 ;;
         esac
@@ -62,6 +64,8 @@ STOPS = {
     "default4_upf": "upf still has a default route",
     "default4_witness-route": "witness-route still has a default route",
     "default6_endpoint-route": "endpoint-route still has a default route",
+    "list_partial_upf": "cannot trust the routes read for upf",
+    "list_default_upf": "upf shows a default route in its route list",
     "partial_upf": "cannot trust the routes read for upf",
     "outside_upf": "upf can route outside the lab",
     "broken_witness-route": "cannot check outside routing in witness-route",

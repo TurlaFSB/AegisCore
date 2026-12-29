@@ -155,12 +155,14 @@ inside upf ip -4 route get "$ue_ip"
 ((rc == 0)) || die "the UPF cannot look up the phone: $err"
 down=" ${out%%$'\n'*} "
 [[ $down == " $ue_ip "* && $down == *" dev ogstun "* ]] || die "the UPF does not send the phone's traffic into ogstun: $out"
-{
-    for service in ue upf endpoint-route witness-route; do
-        echo "## $service"
-        dc exec -T "$service" sh -c 'ip rule && ip route show table all && ip -o link'
-    done
-} >"$run/routes.txt"
+: >"$run/routes.txt"
+for service in ue upf endpoint-route witness-route; do
+    inside "$service" sh -c 'ip rule && ip route show table all && ip -o link'
+    ((rc == 0)) || die "cannot list the routes of $service: $err"
+    printf '## %s\n%s\n' "$service" "$out" >>"$run/routes.txt"
+    # This later listing must not contradict the checks above. The phone keeps its own routes.
+    [[ $service == ue ]] || ! grep -q '^default ' <<<"$out" || die "$service shows a default route in its route list"
+done
 containers=$(dc ps --quiet) || die "cannot list the running containers"
 # shellcheck disable=SC2086 # one argument per container ID
 timeout 60 docker inspect --format '{{.Name}} {{.Image}} {{.State.StartedAt}}' $containers >"$run/containers.txt"

@@ -75,7 +75,9 @@ def send(dest, run, stream, ifname, slots):
                 s.sendto(token.encode(), (dest, PORT))
             except OSError as exc:
                 status, error = "error", str(exc)
-        emit("tx", token=token, seq=seq, planned=planned, mono=now, wall=wall, status=status, error=error)
+        # A send can stall after the clocks were read; its end bounds the real send time.
+        done = time.monotonic()
+        emit("tx", token=token, seq=seq, planned=planned, mono=now, done=done, wall=wall, status=status, error=error)
     receive_until(start + slots * INTERVAL + DRAIN)
     emit("end")
 
