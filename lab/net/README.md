@@ -57,9 +57,17 @@ bash lab/net/lab.sh restart sham   # same run, no action
 bash lab/net/lab.sh restart term   # restart the UPF container once: SIGTERM, 10 s grace
 ```
 
-The phone sends for 80 s and the witness for 95 s. About 15 s after the phone starts, `term` restarts the UPF and `sham` does nothing. The isolation checks run again after the probes. `restart.py` then measures, for the 60 s after the action, when the phone first lost an echo, the longest gap, and the start of the first 50 consecutive echoes within 1 s after a loss. Times are relative to the moment before the restart command was issued. It also lists when the SMF logged a missed heartbeat, an association and a restoration, and counts PDU session establishments logged by the UE.
+The phone sends for 80 s and the witness for 95 s. About 15 s after the phone starts, `term` restarts the UPF and `sham` does nothing. The isolation checks run again after the probes. `restart.py` then measures what the phone saw. Times are relative to `T`, the moment before the restart command was issued.
 
-The result is MEASURED or INCONCLUSIVE, never PASS or FAIL. A failed probe before the action, an unhealthy witness, a lost radio link, an echo without its endpoint receipt and N3 records, a wrong restart state, or any record fault of the rehearsal gives INCONCLUSIVE. A sham with losses is still MEASURED. Nothing here shows that a data session survived.
+- Scored probes are those sent from `T` up to 60 s after it. A probe is lost if no echo arrived within 1 s.
+- Baseline probes are those whose 1 s deadline passed before `T`. Probes still in flight at `T` are counted apart as `in_flight_lost`.
+- Recovery is the first run of 50 consecutive good probes after a loss, sent at or after the new UPF's start time, held for 5 s and confirmed within the 60 s. Echoes from the old UPF cannot count.
+- `longest_miss_run` is a count of consecutive lost probes, not an exact outage length.
+- It also lists when the SMF logged a missed heartbeat, an association and a restoration attempt, and counts PDU session establishments logged by the UE. A logged attempt does not show that restoration succeeded.
+
+The result is MEASURED or INCONCLUSIVE, never PASS or FAIL. A failed probe before the action, an unhealthy witness, a lost radio link anywhere in the run, a reply from the wrong peer, an echo without its endpoint receipt and N3 records, UPF start times that do not fit the command (or change again afterwards), or any record fault of the rehearsal gives INCONCLUSIVE. A sham with losses is still MEASURED. Nothing here shows that a data session survived.
+
+One gap is known: a line missing from the phone sender's own output looks the same as a lost echo.
 
 ## Evidence
 

@@ -24,8 +24,9 @@ def stamp(mono):
 
 def records(arm, outage):
     meta = dict(run=RUN, ue_ip=UE, endpoint=EP, gnb_n3=GNB, upf_n3=UPF,
-                restart=dict(arm=arm, before=ACTION, after=ACTION + 0.5, started_before="a",
-                             started_after="b" if arm == "term" else "a"))
+                restart=dict(arm=arm, before=ACTION, after=ACTION + 0.5, started_before=stamp(90),
+                             started_after=stamp(ACTION + 0.4 if arm == "term" else 90),
+                             started_end=stamp(ACTION + 0.4 if arm == "term" else 90)))
     data = {"sent-phone": [], "sent-witness": [], "endpoint": [event("ready", 98)],
             "capture": [event("ready", 99, ifname="eth0")]}
     data["capture"] += [event("health", i, drops=0, unparsed=0) for i in range(100, 200)]
@@ -93,9 +94,38 @@ class Restart(unittest.TestCase):
         self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
         self.assertIsNone(report["phone"]["recovered_s"])
 
+    def test_old_replies_do_not_count_as_recovery(self):
+        def late_start(meta, data, logs):
+            # One loss at once, the old UPF answers for 6 s, then the real outage.
+            meta["restart"].update(after=ACTION + 8, started_after=stamp(ACTION + 7), started_end=stamp(ACTION + 7))
+
+        report = self.run_script(outage=(123.0, 135.0), change=lambda m, d, g: (
+            late_start(m, d, g), self.drop_reply(d, 150)))
+        self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
+        self.assertAlmostEqual(report["phone"]["recovered_s"], 18.001, places=2)
+
+    @staticmethod
+    def drop_reply(data, slot):
+        token = f"aegis {RUN} phone {slot}"
+        data["sent-phone"][:] = [r for r in data["sent-phone"] if not (r["event"] == "rx" and r["token"] == token)]
+
+    def test_losses_in_flight_at_the_action_are_counted(self):
+        report = self.run_script("sham", (116.7, 116.9))
+        self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
+        self.assertEqual((report["phone"]["lost"], report["phone"]["in_flight_lost"]), (0, 2))
+
+    def test_start_times_must_fit_the_action(self):
+        def at(after, end=None):
+            return lambda m, d, g: m["restart"].update(started_after=after, started_end=end or after)
+
+        for change in (at("later?"), at(stamp(80)), at(stamp(182)), at(stamp(ACTION + 0.4), stamp(150)),
+                       lambda m, d, g: m["restart"].update(after=250)):
+            report = self.run_script(change=change)
+            self.assertTrue(any(line.startswith("E_ACTION") for line in report["evidence"]), report["evidence"][:3])
+
     def test_untrustworthy_records(self):
         cases = {
-            "E_ACTION": lambda m, d, g: m["restart"].update(started_after="a"),
+            "E_ACTION": lambda m, d, g: m["restart"].update(started_after=stamp(90), started_end=stamp(90)),
             "E_RADIO": lambda m, d, g: g["ue"].append((120, "Radio link failure detected")),
             "E_BASELINE": lambda m, d, g: m["restart"].update(before=130, after=131),
             "E_WITNESS_PATH": lambda m, d, g: d["sent-witness"].remove(
@@ -105,6 +135,8 @@ class Restart(unittest.TestCase):
             "E_LOG": lambda m, d, g: g["gnb"].clear(),
             "E_RECEIPT": lambda m, d, g: next(
                 r for r in d["endpoint"] if " phone " in r.get("token", "")).update(mono=190, wall=1800000190),
+            "E_PEER": lambda m, d, g: next(r for r in d["sent-phone"] if r["event"] == "rx").update(peer="10.100.5.99"),
+            "E_TEID": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "gtpu").update(teid="invalid"),
             "E_CAPTURE_DROP": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "health").update(drops=1),
         }
         for reason, change in cases.items():

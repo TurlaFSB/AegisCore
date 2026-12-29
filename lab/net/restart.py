@@ -6,6 +6,7 @@ There is no PASS or FAIL. MEASURED means the records can be trusted, whatever th
 show. Nothing here says whether the data session survived.
 """
 import json
+import re
 import sys
 from collections import defaultdict
 from datetime import datetime
@@ -18,8 +19,11 @@ PROFILE, SCHEMA = "restart-pilot-v1", 1
 SLOTS = {"phone": 800, "witness": 950}
 HORIZON = 60.0          # seconds scored after the action
 WINDOW = 50             # consecutive good slots that show service is back
+TEID = re.compile(r"[0-9a-f]{8}")
+# A Docker timestamp: UTC, with up to nanoseconds.
+STAMP = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,9})?Z")
 SMF_EVENTS = {"no_heartbeat": "No Heartbeat from UPF", "associated": "PFCP associated",
-              "restoration": "PFCP restoration"}
+              "restoration_attempted": "PFCP restoration"}
 RADIO_LOST = ("radio link failure", "signal lost")
 SESSION_UP = "PDU Session establishment is successful"
 # Each log must show its own setup line, or an empty read would look like a quiet service.
@@ -31,11 +35,11 @@ def read_meta(run, digests):
         meta = v.parse(v.read(run, "meta.json", digests))
         action = meta["restart"]
         ok = (set(meta) == {"run", "ue_ip", "endpoint", "gnb_n3", "upf_n3", "restart"}
-              and set(action) == {"arm", "before", "after", "started_before", "started_after"}
+              and set(action) == {"arm", "before", "after", "started_before", "started_after", "started_end"}
               and action["arm"] in ("sham", "term")
               and v.is_kind(action["before"], v.NUMBER) and v.is_kind(action["after"], v.NUMBER)
               and action["before"] <= action["after"]
-              and all(type(action[k]) is str and action[k] for k in ("started_before", "started_after"))
+              and all(type(action[k]) is str and action[k] for k in ("started_before", "started_after", "started_end"))
               and type(meta["run"]) is str and meta["run"].replace("-", "").isalnum()
               and type(meta["ue_ip"]) is str and meta["ue_ip"].startswith(v.UE_PREFIX)
               and (meta["endpoint"], meta["gnb_n3"], meta["upf_n3"]) == (v.ENDPOINT, v.GNB, v.UPF))
@@ -46,15 +50,26 @@ def read_meta(run, digests):
     return meta
 
 
+def utc(stamp):
+    """Wall seconds for a Docker timestamp, or None."""
+    found = STAMP.fullmatch(stamp)
+    if not found:
+        return None
+    try:
+        whole = datetime.fromisoformat(found[1] + "+00:00").timestamp()
+    except ValueError:
+        return None
+    return whole + float(found[2] or 0)
+
+
 def log_lines(run, name, digests):
     """(wall time, text) for each line of a `docker logs --timestamps` file."""
     lines = []
     for line in v.read(run, f"{name}.log", digests).decode("utf-8", "replace").splitlines():
         stamp, _, text = line.partition(" ")
-        try:
-            when = datetime.fromisoformat(stamp[:19] + "+00:00").timestamp() + float("0" + stamp[19:-1])
-        except ValueError:
-            raise v.Bad(f"E_LOG: {name}.log has a line without a timestamp") from None
+        when = utc(stamp)
+        if when is None:
+            raise v.Bad(f"E_LOG: {name}.log has a line without a timestamp")
         lines.append((when, text))
     return lines
 
@@ -101,6 +116,8 @@ def match_traffic(report, data, meta):
         if token not in phone:
             problem(f"E_UNKNOWN_TOKEN: capture saw unexpected token {token!r}")
             continue
+        if not TEID.fullmatch(r["teid"]):
+            problem(f"E_TEID: no valid tunnel identifier for {token!r}")
         shape = (r["outgoing"], r["outer_src"], r["outer_dst"], r["inner_src"], r["inner_dst"])
         ports = (r["inner_sport"], r["inner_dport"])
         if shape == (True, v.GNB, v.UPF, ue, v.ENDPOINT) and ports == (phone_start["sport"], v.PORT):
@@ -121,34 +138,42 @@ def match_traffic(report, data, meta):
     rows = []
     for token, row in phone.items():
         lags, got = phone_rx.get(token, []), received.get(token, [])
-        if lags and not (got and up[token] and down[token]):
+        if lags and not ((ue, phone_start["sport"]) in got and up[token] and down[token]):
             problem(f"E_CONTRADICT: echoed without a matching receipt and N3 record {token!r}")
         if len(lags) > 1 or len(got) > 1 or up[token] > 1 or down[token] > 1:
             report.path.append(f"E_DUPLICATE: {token!r} seen more than once")
         if got and got[0] != (ue, phone_start["sport"]):
             report.path.append(f"E_SOURCE: endpoint saw the wrong source for {token!r}")
-        good = bool(lags) and lags[0] <= v.DEADLINE
-        rows.append((row["planned"], row["mono"], good, row["mono"] + lags[0] if lags else None))
+        first = min(lags, default=None)  # the earliest copy, whatever the file order
+        good = first is not None and first <= v.DEADLINE
+        rows.append((row["planned"], row["mono"], good, row["mono"] + first if lags else None))
     return rows
 
 
-def measure(rows, dispatch):
-    """Loss and recovery seen by the phone, in seconds after the action."""
-    scored = [r for r in rows if dispatch <= r[1] and r[0] < dispatch + HORIZON]
+def measure(rows, dispatch, new_start):
+    """Loss and recovery seen by the phone, in seconds after the action.
+
+    Recovery counts only probes sent at or after new_start, so the old UPF's
+    last replies can never stand in for the new one.
+    """
+    # Both ends of the scored time use the moment of sending.
+    scored = [r for r in rows if dispatch <= r[1] < dispatch + HORIZON]
     lost = [i for i, r in enumerate(scored) if not r[2]]
-    result = {"slots": len(scored), "lost": len(lost), "first_loss_s": None, "recovered_s": None,
-              "confirmed_s": None, "longest_outage_s": 0.0, "lost_after_recovery": 0}
+    result = {"slots": len(scored), "lost": len(lost),
+              # Sent before the action with the deadline after it: not baseline, not scored.
+              "in_flight_lost": sum(not r[2] for r in rows if dispatch - v.DEADLINE < r[1] < dispatch),
+              "first_loss_s": None, "recovered_s": None, "confirmed_s": None,
+              "longest_miss_run": 0, "lost_after_recovery": None}
     if not lost:
         return result
     result["first_loss_s"] = round(scored[lost[0]][1] - dispatch, 3)
-    run = longest = 0
+    run = 0
     for r in scored:
         run = 0 if r[2] else run + 1
-        longest = max(longest, run)
-    result["longest_outage_s"] = round(longest * v.INTERVAL, 1)
+        result["longest_miss_run"] = max(result["longest_miss_run"], run)
     for i in range(lost[0] + 1, len(scored) - WINDOW + 1):
         window = scored[i:i + WINDOW]
-        if all(r[2] for r in window):
+        if window[0][1] >= new_start and all(r[2] for r in window):
             confirmed = max(window[0][1] + WINDOW * v.INTERVAL, max(r[3] for r in window))
             if confirmed <= dispatch + HORIZON:
                 result.update(recovered_s=round(window[0][1] - dispatch, 3),
@@ -166,6 +191,11 @@ def judge(run, report, out):
     changed = action["started_before"] != action["started_after"]
     if changed != (action["arm"] == "term"):
         report.evidence.append(f"E_ACTION: the {action['arm']} run {'did' if changed else 'did not'} restart the UPF")
+    if action["started_end"] != action["started_after"]:
+        report.evidence.append("E_ACTION: the UPF started again after the action")
+    started = [utc(action[k]) for k in ("started_before", "started_after")]
+    if None in started:
+        report.evidence.append("E_ACTION: a UPF start time is not a UTC timestamp")
     data = {name: v.records(run, name, report.digests) for name in v.KINDS}
     logs = {name: log_lines(run, name, report.digests) for name in ("smf", "ue", "gnb")}
     for name, mark in LOG_PROOF.items():
@@ -175,21 +205,32 @@ def judge(run, report, out):
     if rows is None:
         return
     dispatch = action["before"]
-    base = [r for r in rows if r[0] < dispatch - v.GUARD]
+    # Docker stamps times with the wall clock; the records give its offset.
+    offset = data["sent-phone"][0]["wall"] - data["sent-phone"][0]["mono"]
+    new_start = dispatch
+    if action["arm"] == "term" and None not in started:
+        new_start = started[1] - offset
+        inside = action["before"] - v.MAX_CLOCK_SHIFT <= new_start <= action["after"] + v.MAX_CLOCK_SHIFT
+        if not inside or started[1] <= started[0]:
+            report.evidence.append("E_ACTION: the new UPF start is not inside the restart command")
+    if action["after"] > rows[-1][1]:
+        report.evidence.append("E_ACTION: the action ended after the phone stopped sending")
+    base = [r for r in rows if r[1] + v.DEADLINE <= dispatch]
     bad = sum(not r[2] for r in base)
     if len(base) < v.MIN_SLOTS or bad:
         report.evidence.append(f"E_BASELINE: {bad} of {len(base)} probes before the action failed")
     if rows[-1][0] < dispatch + HORIZON:
         report.evidence.append("E_HORIZON: the phone stopped sending before the scored time ended")
-    out["phone"] = measure(rows, dispatch)
+    out["phone"] = measure(rows, dispatch, new_start)
+    if any(line.startswith("E_PEER") for line in report.path):
+        report.evidence.append("E_PEER: a reply came from somewhere other than the endpoint")
 
     if any(mark in text.lower() for name in ("ue", "gnb") for _, text in logs[name] for mark in RADIO_LOST):
         report.evidence.append("E_RADIO: the simulated radio link was lost")
     out["sessions_established"] = sum(SESSION_UP in text for _, text in logs["ue"])
-    # Docker stamps log lines with the wall clock; the records give its offset.
-    wall = dispatch + data["sent-phone"][0]["wall"] - data["sent-phone"][0]["mono"]
+    wall = dispatch + offset
     out["smf"] = [[round(when - wall, 3), name] for when, text in logs["smf"]
-                  for name, mark in SMF_EVENTS.items() if mark in text and when >= wall]
+                  for name, mark in SMF_EVENTS.items() if mark in text and wall <= when < wall + HORIZON]
 
 
 def measure_run(run):

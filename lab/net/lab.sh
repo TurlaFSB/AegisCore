@@ -220,6 +220,7 @@ else
         say "sham: no action"
     fi
     action_after=$(clock)
+    started_after=$(upf_started) || die "cannot inspect the UPF"
 fi
 wait "$phone_pid" || die "the phone sender failed"
 wait "$witness_pid" || die "the witness sender failed"
@@ -233,15 +234,16 @@ if [[ $mode == rehearsal ]]; then
         '{run: $run, ue_ip: $ue, endpoint: "10.100.5.10", gnb_n3: "10.100.2.2", upf_n3: "10.100.2.7",
           transitions: {down_before: $db, down_after: $da, up_before: $ub, up_after: $ua}}' >"$run/meta.json"
 else
-    started_after=$(upf_started) || die "cannot inspect the UPF"
-    check_isolation
+    started_end=$(upf_started) || die "cannot inspect the UPF"
+    # Save the evidence before any later check can stop the run.
     for service in smf ue gnb; do
         dc logs --no-color --no-log-prefix --timestamps "$service" >"$run/$service.log" || die "cannot read the $service log"
     done
-    jq -n --arg run "$id" --arg ue "$ue_ip" --arg arm "$arm" --arg sb "$started_before" --arg sa "$started_after" \
+    jq -n --arg run "$id" --arg ue "$ue_ip" --arg arm "$arm" --arg sb "$started_before" --arg sa "$started_after" --arg se "$started_end" \
         --argjson before "$action_before" --argjson after "$action_after" \
         '{run: $run, ue_ip: $ue, endpoint: "10.100.5.10", gnb_n3: "10.100.2.2", upf_n3: "10.100.2.7",
-          restart: {arm: $arm, before: $before, after: $after, started_before: $sb, started_after: $sa}}' >"$run/meta.json"
+          restart: {arm: $arm, before: $before, after: $after, started_before: $sb, started_after: $sa, started_end: $se}}' >"$run/meta.json"
+    check_isolation
 fi
 
 say "offline check"
