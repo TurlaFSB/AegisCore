@@ -4,7 +4,10 @@
 # saved records offline. No restart and no recovery claim.
 #   bash lab/net/lab.sh            run one rehearsal
 #   KEEP=1 bash lab/net/lab.sh     leave the lab running afterwards
-# Exit status: 0 PASS, 1 FAIL, 2 INCONCLUSIVE, setup failure or cleanup failure.
+#   bash lab/net/lab.sh restart sham|term
+#                                  measure one UPF restart (term) or the same run
+#                                  with no action (sham); see restart.py
+# Exit status: 0 PASS or MEASURED, 1 FAIL, 2 INCONCLUSIVE, setup failure or cleanup failure.
 set -Eeuo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -16,6 +19,13 @@ project=aegis-net
 die() { echo "ERROR: $*" >&2; exit 2; }
 say() { echo "== $*"; }
 dc() { timeout --kill-after=10 180 docker compose -p "$project" -f "$here/compose.yaml" "$@" </dev/null; }
+
+mode=rehearsal arm=""
+case $#:${1:-}:${2:-} in
+    0::) ;;
+    2:restart:sham | 2:restart:term) mode=restart arm=$2 ;;
+    *) die "usage: lab.sh [restart sham|term]" ;;
+esac
 
 mkdir -p "$root/runs"
 exec 9>"$root/runs/.net.lock"
@@ -134,27 +144,30 @@ inside() {
     # ip can return success with a partial list; it only says so on stderr.
     [[ $err != *"may be inconsistent"* ]] || die "cannot trust the routes read for $1: $err"
 }
-for service in upf endpoint-route witness-route; do
-    for family in -4 -6; do
-        inside "$service" ip "$family" route show default
-        ((rc == 0)) || die "cannot read the routes of $service: $err"
-        [[ -z $out ]] || die "$service still has a default route: $out"
+check_isolation() {
+    for service in upf endpoint-route witness-route; do
+        for family in -4 -6; do
+            inside "$service" ip "$family" route show default
+            ((rc == 0)) || die "cannot read the routes of $service: $err"
+            [[ -z $out ]] || die "$service still has a default route: $out"
+        done
+        # A documentation address: a lookup only, no packet is sent.
+        inside "$service" ip -4 route get 192.0.2.1
+        ((rc != 0)) || die "$service can route outside the lab: $out"
+        { ((rc == 2)) && [[ -z $out ]] && grep -qx 'RTNETLINK answers: Network is unreachable' <<<"$err"; } ||
+            die "cannot check outside routing in $service (status $rc): $out $err"
     done
-    # A documentation address: a lookup only, no packet is sent.
-    inside "$service" ip -4 route get 192.0.2.1
-    ((rc != 0)) || die "$service can route outside the lab: $out"
-    { ((rc == 2)) && [[ -z $out ]] && grep -qx 'RTNETLINK answers: Network is unreachable' <<<"$err"; } ||
-        die "cannot check outside routing in $service (status $rc): $out $err"
-done
-# The spaces around a route let the last field match like any other.
-inside endpoint-route ip -4 route get "$ue_ip"
-((rc == 0)) || die "the endpoint cannot look up the phone: $err"
-back=" ${out%%$'\n'*} "
-[[ $back == " $ue_ip "* && $back == *" via 10.100.5.7 "* ]] || die "the endpoint has the wrong route back to the phone: $out"
-inside upf ip -4 route get "$ue_ip"
-((rc == 0)) || die "the UPF cannot look up the phone: $err"
-down=" ${out%%$'\n'*} "
-[[ $down == " $ue_ip "* && $down == *" dev ogstun "* ]] || die "the UPF does not send the phone's traffic into ogstun: $out"
+    # The spaces around a route let the last field match like any other.
+    inside endpoint-route ip -4 route get "$ue_ip"
+    ((rc == 0)) || die "the endpoint cannot look up the phone: $err"
+    back=" ${out%%$'\n'*} "
+    [[ $back == " $ue_ip "* && $back == *" via 10.100.5.7 "* ]] || die "the endpoint has the wrong route back to the phone: $out"
+    inside upf ip -4 route get "$ue_ip"
+    ((rc == 0)) || die "the UPF cannot look up the phone: $err"
+    down=" ${out%%$'\n'*} "
+    [[ $down == " $ue_ip "* && $down == *" dev ogstun "* ]] || die "the UPF does not send the phone's traffic into ogstun: $out"
+}
+check_isolation
 : >"$run/routes.txt"
 for service in ue upf endpoint-route witness-route; do
     inside "$service" sh -c 'ip rule && ip route show table all && ip -o link'
@@ -167,40 +180,80 @@ containers=$(dc ps --quiet) || die "cannot list the running containers"
 # shellcheck disable=SC2086 # one argument per container ID
 timeout 60 docker inspect --format '{{.Name}} {{.Image}} {{.State.StartedAt}}' $containers >"$run/containers.txt"
 
-say "probes: one per 100 ms from phone and witness, about 60 s"
+phone_slots=450 witness_slots=600
+if [[ $mode == restart ]]; then
+    phone_slots=800 witness_slots=950
+    upf_id=$(dc ps --quiet upf) && [[ -n $upf_id ]] || die "cannot find the UPF container"
+    upf_started() { timeout 60 docker inspect --format '{{.State.StartedAt}}' "$upf_id"; }
+fi
+say "probes: one per 100 ms from phone and witness"
 # shellcheck disable=SC2329 # called through wait_for
 started() { grep -q '"event": "start"' "$run/$1" 2>/dev/null; }
-dc exec -T witness python /probe.py send 10.100.5.10 "$id" witness eth0 600 >"$run/sent-witness.ndjson" &
+dc exec -T witness python /probe.py send 10.100.5.10 "$id" witness eth0 "$witness_slots" >"$run/sent-witness.ndjson" &
 witness_pid=$!
 wait_for 30 "the witness sender" started sent-witness.ndjson
-dc exec -T phone python /probe.py send 10.100.5.10 "$id" phone uesimtun0 450 >"$run/sent-phone.ndjson" &
+dc exec -T phone python /probe.py send 10.100.5.10 "$id" phone uesimtun0 "$phone_slots" >"$run/sent-phone.ndjson" &
 phone_pid=$!
 wait_for 30 "the phone sender" started sent-phone.ndjson
-sleep 8
-say "path cut (UPF tunnel device down)"
-down_before=$(clock)
-dc exec -T upf ip link set ogstun down
-down_after=$(clock)
-dc exec -T upf ip -o link show ogstun >"$run/ogstun-cut.txt"
-grep -q 'state DOWN' "$run/ogstun-cut.txt" || die "the tunnel device did not go down"
-sleep 8
-say "path restored"
-up_before=$(clock)
-dc exec -T upf ip link set ogstun up
-up_after=$(clock)
+if [[ $mode == rehearsal ]]; then
+    sleep 8
+    say "path cut (UPF tunnel device down)"
+    down_before=$(clock)
+    dc exec -T upf ip link set ogstun down
+    down_after=$(clock)
+    dc exec -T upf ip -o link show ogstun >"$run/ogstun-cut.txt"
+    grep -q 'state DOWN' "$run/ogstun-cut.txt" || die "the tunnel device did not go down"
+    sleep 8
+    say "path restored"
+    up_before=$(clock)
+    dc exec -T upf ip link set ogstun up
+    up_after=$(clock)
+else
+    sleep 15
+    started_before=$(upf_started) || die "cannot inspect the UPF"
+    action_before=$(clock)
+    if [[ $arm == term ]]; then
+        say "restarting the UPF"
+        timeout 60 docker container restart --signal SIGTERM -t 10 "$upf_id" >"$run/restart.txt" 2>&1 ||
+            die "the restart command failed; see $run/restart.txt"
+    else
+        say "sham: no action"
+    fi
+    action_after=$(clock)
+fi
 wait "$phone_pid" || die "the phone sender failed"
 wait "$witness_pid" || die "the witness sender failed"
 sleep 3
 
 events endpoint endpoint.ndjson
 events capture capture.ndjson
-jq -n --arg run "$id" --arg ue "$ue_ip" \
-    --argjson db "$down_before" --argjson da "$down_after" --argjson ub "$up_before" --argjson ua "$up_after" \
-    '{run: $run, ue_ip: $ue, endpoint: "10.100.5.10", gnb_n3: "10.100.2.2", upf_n3: "10.100.2.7",
-      transitions: {down_before: $db, down_after: $da, up_before: $ub, up_after: $ua}}' >"$run/meta.json"
+if [[ $mode == rehearsal ]]; then
+    jq -n --arg run "$id" --arg ue "$ue_ip" \
+        --argjson db "$down_before" --argjson da "$down_after" --argjson ub "$up_before" --argjson ua "$up_after" \
+        '{run: $run, ue_ip: $ue, endpoint: "10.100.5.10", gnb_n3: "10.100.2.2", upf_n3: "10.100.2.7",
+          transitions: {down_before: $db, down_after: $da, up_before: $ub, up_after: $ua}}' >"$run/meta.json"
+else
+    started_after=$(upf_started) || die "cannot inspect the UPF"
+    check_isolation
+    for service in smf ue gnb; do
+        dc logs --no-color --no-log-prefix --timestamps "$service" >"$run/$service.log" || die "cannot read the $service log"
+    done
+    jq -n --arg run "$id" --arg ue "$ue_ip" --arg arm "$arm" --arg sb "$started_before" --arg sa "$started_after" \
+        --argjson before "$action_before" --argjson after "$action_after" \
+        '{run: $run, ue_ip: $ue, endpoint: "10.100.5.10", gnb_n3: "10.100.2.2", upf_n3: "10.100.2.7",
+          restart: {arm: $arm, before: $before, after: $after, started_before: $sb, started_after: $sa}}' >"$run/meta.json"
+fi
 
 say "offline check"
 result=0
+if [[ $mode == restart ]]; then
+    python3 -I "$here/restart.py" "$run" >"$run/verdict.txt" || result=$?
+    cat "$run/verdict.txt"
+    reported=$(jq -r .verdict "$run/report.json") || reported=none
+    if [[ $result:$reported == 0:MEASURED ]]; then verdict=MEASURED; else verdict=INCONCLUSIVE result=2; fi
+    complete=1
+    exit "$result"
+fi
 # Not piped: a failed write must not read as a path failure.
 python3 -I "$here/validate.py" "$run" >"$run/verdict.txt" || result=$?
 cat "$run/verdict.txt"

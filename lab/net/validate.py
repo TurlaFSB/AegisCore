@@ -161,9 +161,9 @@ class Report:
                 "inputs": self.digests}
 
 
-def ledger(report, rows, stream, run_id, source):
+def ledger(report, rows, stream, run_id, source, slots=None):
     """Check one sender's slot ledger. Returns (start, end, tx by token) or None."""
-    code, slots = stream.upper(), SLOTS[stream]
+    code, slots = stream.upper(), slots or SLOTS[stream]
     problem = report.evidence.append
     kinds = [r["event"] for r in rows]
     if kinds.count("start") != 1 or kinds.count("end") != 1 or kinds[0] != "start" or kinds[-1] != "end":

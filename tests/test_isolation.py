@@ -77,7 +77,7 @@ STOPS = {
 
 
 class Isolation(unittest.TestCase):
-    def run_lab(self, case):
+    def run_lab(self, case, *args):
         with tempfile.TemporaryDirectory() as tmp:
             net = Path(tmp) / "lab" / "net"
             shutil.copytree(NET, net, ignore=shutil.ignore_patterns("runs", "__pycache__"))
@@ -91,8 +91,16 @@ class Isolation(unittest.TestCase):
             env = dict(os.environ, PATH=f"{fake.parent}:{os.environ['PATH']}", FAKE_CASE=case,
                        AEGIS_ALLOW_DIRTY="1")
             env.pop("KEEP", None)
-            return subprocess.run(["bash", str(net / "lab.sh")], env=env, capture_output=True,
+            return subprocess.run(["bash", str(net / "lab.sh"), *args], env=env, capture_output=True,
                                   text=True, timeout=120)
+
+    def test_unknown_arguments_stop_before_setup(self):
+        for args in (["restart"], ["restart", "kill"], ["term"], ["restart", "term", "x"]):
+            with self.subTest(args=args):
+                result = self.run_lab("good", *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("usage: lab.sh", result.stderr)
+                self.assertNotIn("== core", result.stdout)
 
     def test_stops_before_probes(self):
         for case, message in STOPS.items():

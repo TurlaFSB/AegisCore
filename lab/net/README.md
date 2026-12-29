@@ -1,6 +1,6 @@
 # Phone-path measurement rehearsal
 
-One Open5GS core, one UERANSIM gNB and UE with one synthetic subscriber, and one UDP endpoint. The rehearsal checks the measuring equipment before any restart experiment: fixed-rate probes, a capture that does not live in the function to be restarted, and an offline check that matches every probe by its exact text. It restarts nothing and makes no recovery claim.
+One Open5GS core, one UERANSIM gNB and UE with one synthetic subscriber, and one UDP endpoint. The rehearsal checks the measuring equipment before any restart experiment: fixed-rate probes, a capture that does not live in the function to be restarted, and an offline check that matches every probe by its exact text. The rehearsal restarts nothing and makes no recovery claim; the restart pilot below is a separate mode.
 
 ```bash
 bash lab/net/lab.sh            # one rehearsal, about two minutes of probing and setup; tears the lab down
@@ -49,6 +49,17 @@ The witness (on n6) and the phone each send one numbered probe every 100 ms, wit
 It also requires no local send errors or skipped slots, 99th percentile send lateness of 20 ms or less, and a capture that reports at least every 1.5 s with no dropped or unreadable packets. After a PASS the script changes one captured probe number in a copy of the records; the check must reject that copy.
 
 Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict, whether the container list and service logs were saved, and the teardown separately. `report.json` is written before the logs are saved and the lab is torn down, so only `summary.txt` says whether a run counts. A run with unsaved logs, an interrupted run, a validator result without its matching report, or a failed self-check is INCONCLUSIVE, never PASS or FAIL.
+
+## Restart pilot
+
+```bash
+bash lab/net/lab.sh restart sham   # same run, no action
+bash lab/net/lab.sh restart term   # restart the UPF container once: SIGTERM, 10 s grace
+```
+
+The phone sends for 80 s and the witness for 95 s. About 15 s after the phone starts, `term` restarts the UPF and `sham` does nothing. The isolation checks run again after the probes. `restart.py` then measures, for the 60 s after the action, when the phone first lost an echo, the longest gap, and the start of the first 50 consecutive echoes within 1 s after a loss. Times are relative to the moment before the restart command was issued. It also lists when the SMF logged a missed heartbeat, an association and a restoration, and counts PDU session establishments logged by the UE.
+
+The result is MEASURED or INCONCLUSIVE, never PASS or FAIL. A failed probe before the action, an unhealthy witness, a lost radio link, an echo without its endpoint receipt and N3 records, a wrong restart state, or any record fault of the rehearsal gives INCONCLUSIVE. A sham with losses is still MEASURED. Nothing here shows that a data session survived.
 
 ## Evidence
 
