@@ -36,9 +36,9 @@ All networks except n6 are `internal`. n6 cannot be: Docker then drops packets c
 
 ## What one run does
 
-The witness (on n6) and the phone each send one numbered probe every 100 ms, without waiting for replies. After about 8 s the UPF tunnel device is taken down for about 8 s, then restored. Capture runs at the gNB and records GTP-U in both directions.
+The witness (on n6) and the phone each send one numbered probe every 100 ms, without waiting for replies. After about 8 s the UPF tunnel device is taken down for about 8 s, then restored. Capture runs at the gNB and records GTP-U in both directions, with each frame's packet type, source MAC address and TTL.
 
-`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, unbroken capture health, and wall minus monotonic time that varies by at most 0.5 s across all records. Every send call must return within its 100 ms slot (this bounds when the probe left; it is not the time it left), each sender's records must be in an order one process could write them, it must have looked at its socket at least every 250 ms, and it must have saved as many reply lines as it counted. Also, a reply that is on time only if counted from the end of its send is ambiguous, and every echo needs an endpoint receipt between its send and its reply. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or whose planned time, send start and send end do not fall in the same phase, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
+`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, unbroken capture health, and wall minus monotonic time that varies by at most 0.5 s across all records. Every send call must return within its 100 ms slot (this bounds when the probe left; it is not the time it left), each sender's records must be in an order one process could write them, it must have looked at its socket at least every 250 ms, it must have had no receive errors, and it must have saved as many reply lines as it counted. A captured packet may not predate the send of its probe. Also, a reply that is on time only if counted from the end of its send is ambiguous, and every echo needs an endpoint receipt between its send and its reply. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or whose planned time, send start and send end do not fall in the same phase, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
 
 | Phase | Required for every probe |
 |---|---|
@@ -69,7 +69,7 @@ The result is MEASURED or INCONCLUSIVE, never PASS or FAIL. A failed probe befor
 
 ## Evidence
 
-`runs/net-<id>/` (gitignored) holds `summary.txt`, `verdict.txt`, `report.json`, `meta.json` (run ID and tunnel command times), `revision.txt`, `images.txt`, `containers.txt`, `routes.txt`, the `sent-*`, `capture` and `endpoint` records, and the service logs.
+`runs/net-<id>/` (gitignored) holds `summary.txt`, `links.txt` (N3 interface and neighbour addresses before and after), `verdict.txt`, `report.json`, `meta.json` (run ID and tunnel command times), `revision.txt`, `images.txt`, `containers.txt`, `routes.txt`, the `sent-*`, `capture` and `endpoint` records, and the service logs.
 
 ## Limits
 

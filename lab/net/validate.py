@@ -17,7 +17,7 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-PROFILE, SCHEMA = "rehearsal-v1", 2
+PROFILE, SCHEMA = "rehearsal-v1", 3
 SLOTS = {"phone": 450, "witness": 600}
 INTERVAL, START_LEAD, DRAIN = 0.1, 0.2, 1.5
 ENDPOINT, GNB, UPF, WITNESS = "10.100.5.10", "10.100.2.2", "10.100.2.7", "10.100.5.11"
@@ -38,7 +38,7 @@ PROBE = {
     "start": {"stream": TEXT, "src": TEXT, "sport": COUNT, "slots": COUNT, "ifindex": COUNT},
     "tx": {"token": TEXT, "seq": COUNT, "planned": NUMBER, "done": NUMBER, "status": TEXT, "error": MAYBE_TEXT},
     "rx": {"token": TEXT, "peer": TEXT, "peer_port": COUNT},
-    "end": {"stall": NUMBER, "echoes": COUNT},
+    "end": {"stall": NUMBER, "echoes": COUNT, "errors": COUNT},
 }
 KINDS = {
     "sent-phone": PROBE,
@@ -48,7 +48,8 @@ KINDS = {
         "ready": {"ifname": TEXT},
         "health": {"drops": COUNT, "unparsed": COUNT},
         "gtpu": {"token": TEXT, "outgoing": FLAG, "teid": TEXT, "outer_src": TEXT, "outer_dst": TEXT,
-                 "inner_src": TEXT, "inner_sport": COUNT, "inner_dst": TEXT, "inner_dport": COUNT},
+                 "inner_src": TEXT, "inner_sport": COUNT, "inner_dst": TEXT, "inner_dport": COUNT,
+                 "pkttype": COUNT, "src_mac": TEXT, "ttl": COUNT},
     },
 }
 
@@ -207,6 +208,8 @@ def ledger(report, rows, stream, run_id, source, slots=None):
             floor = r["mono"]
     if end["echoes"] != kinds.count("rx"):
         problem(f"E_{code}_COUNT: {kinds.count('rx')} reply lines saved, the sender wrote {end['echoes']}")
+    if end["errors"]:
+        problem(f"E_{code}_SOCKET: {end['errors']} receive errors, replies may be missing")
     if not 0 <= end["stall"] <= MAX_STALL:
         problem(f"E_{code}_STALL: the sender did not look at its socket for {end['stall']:.3f} s")
     if end["mono"] < tx[-1]["planned"] + INTERVAL + DRAIN - EPSILON or end["mono"] < max(r["mono"] for r in rows):
@@ -311,8 +314,8 @@ def judge(run, report):
             continue
         if len(r["teid"]) != 8 or any(c not in "0123456789abcdef" for c in r["teid"]):
             report.evidence.append(f"E_TEID: no valid tunnel identifier for {token!r}")
-        if r["mono"] < phone[token]["mono"] - DEADLINE:
-            report.evidence.append(f"E_CAUSAL: captured well before the send of {token!r}")
+        if r["mono"] < phone[token]["mono"]:
+            report.evidence.append(f"E_CAUSAL: captured before the send of {token!r}")
         shape = (r["outgoing"], r["outer_src"], r["outer_dst"], r["inner_src"], r["inner_dst"])
         ports = (r["inner_sport"], r["inner_dport"])
         if shape == (True, GNB, UPF, ue, ENDPOINT) and ports == (phone_start["sport"], PORT):
@@ -349,7 +352,7 @@ def judge(run, report):
             report.path.append(f"E_DUPLICATE: {name}: {token!r} delivered more than once")
         if up[token] > 1 or down[token] > 1:
             report.path.append(f"E_DUPLICATE_N3: {name}: {token!r} seen more than once on N3")
-        if got and got[0] != (ue, phone_start["sport"]):
+        if any(entry != (ue, phone_start["sport"]) for entry in got):
             report.path.append(f"E_SOURCE: {name}: endpoint saw the wrong source for {token!r}")
         if name in ("base", "restored"):
             if not lags or lags[0] > DEADLINE:

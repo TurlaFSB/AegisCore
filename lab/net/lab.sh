@@ -187,6 +187,15 @@ if [[ $mode == restart ]]; then
     upf_id=$(dc ps --quiet upf) && [[ -n $upf_id ]] || die "cannot find the UPF container"
     upf_started() { timeout 60 docker inspect --format '{{.State.StartedAt}}' "$upf_id"; }
 fi
+# Interface and neighbour addresses on N3, to name the sender of a captured frame.
+save_links() {
+    for service in gnb upf; do
+        inside "$service" sh -c 'ip -o link && ip neigh'
+        ((rc == 0)) || die "cannot list the interfaces of $service: $err"
+        printf '## %s %s\n%s\n' "$service" "$1" "$out" >>"$run/links.txt"
+    done
+}
+save_links before
 say "probes: one per 100 ms from phone and witness"
 # shellcheck disable=SC2329 # called through wait_for
 started() { grep -q '"event": "start"' "$run/$1" 2>/dev/null; }
@@ -244,6 +253,7 @@ else
         --argjson before "$action_before" --argjson after "$action_after" \
         '{run: $run, ue_ip: $ue, endpoint: "10.100.5.10", gnb_n3: "10.100.2.2", upf_n3: "10.100.2.7",
           restart: {arm: $arm, before: $before, after: $after, started_before: $sb, started_after: $sa, started_end: $se}}' >"$run/meta.json"
+    save_links after
     check_isolation
 fi
 

@@ -47,10 +47,10 @@ def send(dest, run, stream, ifname, slots):
 
     # stall: the longest time between two looks at the socket. A reply read late
     # because this process was paused must not read as a slow or lost path.
-    stall, looked, echoes = 0.0, time.monotonic(), 0
+    stall, looked, echoes, errors = 0.0, time.monotonic(), 0, 0
 
     def receive_until(when):
-        nonlocal stall, looked, echoes
+        nonlocal stall, looked, echoes, errors
         while True:
             ready = select.select([s], [], [], max(0.0, min(when - time.monotonic(), INTERVAL)))[0]
             now = time.monotonic()
@@ -58,7 +58,10 @@ def send(dest, run, stream, ifname, slots):
             if ready:
                 try:
                     data, peer = s.recvfrom(2048)
+                except BlockingIOError:
+                    continue
                 except OSError:
+                    errors += 1  # a reply may be gone: it must not read as path loss
                     continue
                 emit("rx", token=data.decode(errors="replace"), peer=peer[0], peer_port=peer[1])
                 echoes += 1
@@ -87,7 +90,7 @@ def send(dest, run, stream, ifname, slots):
         emit("tx", token=token, seq=seq, planned=planned, mono=now, done=done, wall=wall, status=status, error=error)
     receive_until(start + slots * INTERVAL + DRAIN)
     # echoes lets a reader notice a reply line missing from the saved output.
-    emit("end", stall=stall, echoes=echoes)
+    emit("end", stall=stall, echoes=echoes, errors=errors)
 
 
 def udp_packet(packet):
@@ -166,7 +169,8 @@ def capture(address):
             unparsed += 1
             continue
         if inner["payload"].startswith(PREFIX):
-            emit("gtpu", token=inner["payload"].decode(errors="replace"),
+            # Who handed the frame over: needed to explain a copy coming back.
+            emit("gtpu", pkttype=meta[2], src_mac=meta[4].hex(), ttl=packet[8], token=inner["payload"].decode(errors="replace"),
                  outgoing=meta[2] == OUTGOING, teid=outer["payload"][4:8].hex(),
                  outer_src=outer["src"], outer_dst=outer["dst"],
                  inner_src=inner["src"], inner_sport=inner["sport"],

@@ -44,9 +44,10 @@ def clean():
                 for out in ([True, False] if through else [True]):
                     a, b, x, y, j, k = (GNB, UPF, UE, EP, port, 9000) if out else (UPF, GNB, EP, UE, 9000, port)
                     capture.append(event("gtpu", t + (0.002 if out else 0.006), token=token, outgoing=out,
+                                             pkttype=4 if out else 0, src_mac="02420a640202", ttl=64,
                                          outer_src=a, outer_dst=b, inner_src=x, inner_dst=y,
                                          inner_sport=j, inner_dport=k, teid="00000001"))
-        rows.append(event("end", t + 1.6, stall=0.101, echoes=sum(r["event"] == "rx" for r in rows)))
+        rows.append(event("end", t + 1.6, stall=0.101, errors=0, echoes=sum(r["event"] == "rx" for r in rows)))
     endpoint.sort(key=lambda r: r["mono"])
     capture.sort(key=lambda r: r["mono"])
     return meta, {"sent-phone": phone, "sent-witness": witness, "endpoint": endpoint, "capture": capture}
@@ -148,6 +149,10 @@ def damage(case, meta, data):
             p[-1]["echoes"] -= 1
     elif case == "rx_first":
         p[1], p[2] = p[2], p[1]
+    elif case == "socket_error":
+        p[-1]["errors"] = 1
+    elif case == "early_capture":
+        next(r for r in data["capture"] if r["event"] == "gtpu")["mono"] -= 0.2
     elif case == "stalled_reader":
         p[-1]["stall"] = 1.1
     elif case in ("p99_limit", "slot_limit"):
@@ -186,6 +191,7 @@ CASES = {
     "stalled_send": (2, "E_PHONE_LATE"), "slow_send": (0, None), "ambiguous_reply": (2, "E_SEND_TIMING"),
     "lost_receipt": (2, "E_RECEIPT"), "lost_witness": (2, "E_RECEIPT"), "cut_edge_receipt": (2, "E_RECEIPT"),
     "bad_time": (2, "E_RECEIPT"), "dropped_line": (2, "E_PHONE_COUNT"), "rx_first": (2, "E_PHONE_ORDER"),
+    "socket_error": (2, "E_PHONE_SOCKET"), "early_capture": (2, "E_CAUSAL"),
     "stalled_reader": (2, "E_PHONE_STALL"), "p99_limit": (0, None), "slot_limit": (2, "E_PHONE_LATE"),
     "short_capture": (2, "E_CAPTURE_GAP"), "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
 }

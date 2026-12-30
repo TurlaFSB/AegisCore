@@ -46,9 +46,10 @@ def records(arm, outage):
                 for out in ([True, False] if through else [True]):
                     a, b, x, y, j, k = (GNB, UPF, UE, EP, port, 9000) if out else (UPF, GNB, EP, UE, 9000, port)
                     data["capture"].append(event("gtpu", t + (0.002 if out else 0.006), token=token, outgoing=out,
+                                             pkttype=4 if out else 0, src_mac="02420a640202", ttl=64,
                                                  outer_src=a, outer_dst=b, inner_src=x, inner_dst=y,
                                                  inner_sport=j, inner_dport=k, teid="00000001"))
-        rows.append(event("end", t + 1.6, stall=0.101, echoes=sum(r["event"] == "rx" for r in rows)))
+        rows.append(event("end", t + 1.6, stall=0.101, errors=0, echoes=sum(r["event"] == "rx" for r in rows)))
     data["endpoint"].sort(key=lambda r: r["mono"])
     data["capture"].sort(key=lambda r: r["mono"])
     logs = {"ue": [(101, "[nas] [info] PDU Session establishment is successful PSI[1]")],
@@ -140,6 +141,15 @@ class Restart(unittest.TestCase):
         data["sent-phone"][:] = [r for r in data["sent-phone"] if not (r["event"] == "rx" and r["token"] == token)]
         data["sent-phone"][-1]["echoes"] -= 1
 
+    def test_a_wrong_source_on_any_receipt_is_reported(self):
+        def second(meta, data, logs):
+            row = next(r for r in data["endpoint"] if " phone " in r.get("token", ""))
+            data["endpoint"].append(dict(row, sport=12345, mono=row["mono"] + 0.001, wall=row["wall"] + 0.001))
+            data["endpoint"].sort(key=lambda r: r["mono"])
+
+        report = self.run_script("sham", None, second)
+        self.assertTrue(any(line.startswith("E_SOURCE") for line in report["anomalies"]), report["anomalies"][:3])
+
     def test_losses_in_flight_at_the_action_are_counted(self):
         report = self.run_script("sham", (116.7, 116.9))
         self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
@@ -168,6 +178,8 @@ class Restart(unittest.TestCase):
                 r for r in d["endpoint"] if " phone " in r.get("token", "")).update(mono=190, wall=1800000190),
             "E_PEER": lambda m, d, g: next(r for r in d["sent-phone"] if r["event"] == "rx").update(peer="10.100.5.99"),
             "E_TEID": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "gtpu").update(teid="invalid"),
+            "E_PHONE_SOCKET": lambda m, d, g: d["sent-phone"][-1].update(errors=1),
+            "E_CAUSAL": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "gtpu").update(mono=100),
             "E_CAPTURE_DROP": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "health").update(drops=1),
         }
         for reason, change in cases.items():

@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate as v  # noqa: E402
 
-PROFILE, SCHEMA = "restart-pilot-v1", 3
+PROFILE, SCHEMA = "restart-pilot-v1", 4
 SLOTS = {"phone": 800, "witness": 950}
 HORIZON = 60.0          # seconds scored after the action
 WINDOW = 50             # consecutive good slots that show service is back
@@ -118,6 +118,8 @@ def match_traffic(report, data, meta):
             continue
         if not TEID.fullmatch(r["teid"]):
             problem(f"E_TEID: no valid tunnel identifier for {token!r}")
+        if r["mono"] < phone[token]["mono"]:
+            problem(f"E_CAUSAL: captured before the send of {token!r}")
         shape = (r["outgoing"], r["outer_src"], r["outer_dst"], r["inner_src"], r["inner_dst"])
         ports = (r["inner_sport"], r["inner_dport"])
         if shape == (True, v.GNB, v.UPF, ue, v.ENDPOINT) and ports == (phone_start["sport"], v.PORT):
@@ -142,7 +144,7 @@ def match_traffic(report, data, meta):
             problem(f"E_CONTRADICT: echoed without a matching receipt and N3 record {token!r}")
         if len(lags) > 1 or len(got) > 1 or up[token] > 1 or down[token] > 1:
             report.path.append(f"E_DUPLICATE: {token!r} seen more than once")
-        if got and got[0] != (ue, phone_start["sport"]):
+        if any(entry != (ue, phone_start["sport"]) for entry in got):
             report.path.append(f"E_SOURCE: endpoint saw the wrong source for {token!r}")
         first = min(lags, default=None)  # the earliest copy, whatever the file order
         good = first is not None and first <= v.DEADLINE
