@@ -61,7 +61,7 @@ The phone sends for 80 s and the witness for 95 s. About 15 s after the phone st
 
 - Scored probes are those sent from `T` up to 60 s after it. A probe is lost if no echo arrived within 1 s.
 - Baseline probes are those whose 1 s deadline passed before `T`. Probes still in flight at `T` are counted apart as `in_flight_lost`.
-- Recovery is the first run of 50 consecutive good probes after a loss, sent at or after the new UPF's start time, held for 5 s and confirmed within the 60 s. Echoes from the old UPF cannot count.
+- Recovery is the first run of 50 consecutive good probes after a loss, sent after the restart command returned, held for 5 s and confirmed within the 60 s. Echoes from the old UPF cannot count. It is therefore the first qualifying service seen after the command returned, not the moment the UPF became ready: service that began earlier is not credited. UPF start times and SMF log times come from the wall clock and are checks and diagnostics only.
 - `longest_miss_run` is a count of consecutive lost probes, not an exact outage length.
 - It also lists when the SMF logged a missed heartbeat, an association and a restoration attempt, and counts PDU session establishments logged by the UE. A logged attempt does not show that restoration succeeded.
 

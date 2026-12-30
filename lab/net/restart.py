@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate as v  # noqa: E402
 
-PROFILE, SCHEMA = "restart-pilot-v1", 2
+PROFILE, SCHEMA = "restart-pilot-v1", 3
 SLOTS = {"phone": 800, "witness": 950}
 HORIZON = 60.0          # seconds scored after the action
 WINDOW = 50             # consecutive good slots that show service is back
@@ -150,11 +150,12 @@ def match_traffic(report, data, meta):
     return rows
 
 
-def measure(rows, dispatch, new_start):
+def measure(rows, dispatch, returned):
     """Loss and recovery seen by the phone, in seconds after the action.
 
-    Recovery counts only probes sent at or after new_start, so the old UPF's
-    last replies can never stand in for the new one.
+    Recovery counts only probes sent after the restart command returned, on the
+    senders' own monotonic clock. By then the old UPF is gone, and no wall-clock
+    conversion can move the boundary. Service seen earlier is not credited.
     """
     # Both ends of the scored time use the moment of sending.
     scored = [r for r in rows if dispatch <= r[1] < dispatch + HORIZON]
@@ -173,7 +174,7 @@ def measure(rows, dispatch, new_start):
         result["longest_miss_run"] = max(result["longest_miss_run"], run)
     for i in range(lost[0] + 1, len(scored) - WINDOW + 1):
         window = scored[i:i + WINDOW]
-        if window[0][1] >= new_start and all(r[2] for r in window):
+        if window[0][1] >= returned and all(r[2] for r in window):
             confirmed = max(window[0][1] + WINDOW * v.INTERVAL, max(r[3] for r in window))
             if confirmed <= dispatch + HORIZON:
                 result.update(recovered_s=round(window[0][1] - dispatch, 3),
@@ -207,7 +208,6 @@ def judge(run, report, out):
     dispatch = action["before"]
     # Docker stamps times with the wall clock; the records give its offset.
     offset = data["sent-phone"][0]["wall"] - data["sent-phone"][0]["mono"]
-    new_start = dispatch
     if action["arm"] == "term" and None not in started:
         new_start = started[1] - offset
         inside = action["before"] - v.MAX_CLOCK_SHIFT <= new_start <= action["after"] + v.MAX_CLOCK_SHIFT
@@ -221,7 +221,7 @@ def judge(run, report, out):
         report.evidence.append(f"E_BASELINE: {bad} of {len(base)} probes before the action failed")
     if rows[-1][0] < dispatch + HORIZON:
         report.evidence.append("E_HORIZON: the phone stopped sending before the scored time ended")
-    out["phone"] = measure(rows, dispatch, new_start)
+    out["phone"] = measure(rows, dispatch, action["after"])
     if any(line.startswith("E_PEER") for line in report.path):
         report.evidence.append("E_PEER: a reply came from somewhere other than the endpoint")
 

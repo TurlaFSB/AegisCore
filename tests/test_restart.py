@@ -104,6 +104,36 @@ class Restart(unittest.TestCase):
         self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
         self.assertAlmostEqual(report["phone"]["recovered_s"], 18.001, places=2)
 
+    def test_a_wall_clock_step_does_not_move_recovery(self):
+        # 50 good probes right after the action, then a long outage. Stepping the
+        # wall clock by 360 ms must not change which run of replies is chosen.
+        def lose(data):
+            self.drop_reply(data, 150)
+            for slot in range(201, 330):
+                self.drop_reply(data, slot)
+
+        def step(meta, data, logs):
+            lose(data)
+            for rows in data.values():
+                for row in rows:
+                    if row["mono"] >= 111:
+                        row["wall"] += 0.36
+            for key in ("started_after", "started_end"):
+                meta["restart"][key] = stamp(ACTION + 0.445)
+
+        def early_start(meta, data, logs):
+            lose(data)
+            for key in ("started_after", "started_end"):
+                meta["restart"][key] = stamp(ACTION + 0.085)
+
+        seen = []
+        for change in (early_start, step):
+            report = self.run_script("term", None, change)
+            self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
+            seen.append((report["phone"]["recovered_s"], report["phone"]["lost"]))
+        self.assertEqual(seen[0], seen[1])
+        self.assertAlmostEqual(seen[0][0], 18.001, places=2)
+
     @staticmethod
     def drop_reply(data, slot):
         token = f"aegis {RUN} phone {slot}"
