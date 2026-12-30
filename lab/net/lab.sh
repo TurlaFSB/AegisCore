@@ -173,8 +173,9 @@ for service in ue upf endpoint-route witness-route; do
     inside "$service" sh -c 'ip rule && ip route show table all && ip -o link'
     ((rc == 0)) || die "cannot list the routes of $service: $err"
     printf '## %s\n%s\n' "$service" "$out" >>"$run/routes.txt"
-    # This later listing must not contradict the checks above. The phone keeps its own routes.
-    [[ $service == ue ]] || ! grep -q '^default ' <<<"$out" || die "$service shows a default route in its route list"
+    # Isolation rests on the lookups above; this list is kept for diagnosis. It must
+    # still not show a default route. The phone keeps its own routes.
+    [[ $service == ue || $'\n'$out != *$'\ndefault '* ]] || die "$service shows a default route in its route list"
 done
 containers=$(dc ps --quiet) || die "cannot list the running containers"
 # shellcheck disable=SC2086 # one argument per container ID

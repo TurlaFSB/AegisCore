@@ -48,7 +48,7 @@ def records(arm, outage):
                     data["capture"].append(event("gtpu", t + (0.002 if out else 0.006), token=token, outgoing=out,
                                                  outer_src=a, outer_dst=b, inner_src=x, inner_dst=y,
                                                  inner_sport=j, inner_dport=k, teid="00000001"))
-        rows.append(event("end", t + 1.6))
+        rows.append(event("end", t + 1.6, stall=0.101, echoes=sum(r["event"] == "rx" for r in rows)))
     data["endpoint"].sort(key=lambda r: r["mono"])
     data["capture"].sort(key=lambda r: r["mono"])
     logs = {"ue": [(101, "[nas] [info] PDU Session establishment is successful PSI[1]")],
@@ -108,6 +108,7 @@ class Restart(unittest.TestCase):
     def drop_reply(data, slot):
         token = f"aegis {RUN} phone {slot}"
         data["sent-phone"][:] = [r for r in data["sent-phone"] if not (r["event"] == "rx" and r["token"] == token)]
+        data["sent-phone"][-1]["echoes"] -= 1
 
     def test_losses_in_flight_at_the_action_are_counted(self):
         report = self.run_script("sham", (116.7, 116.9))

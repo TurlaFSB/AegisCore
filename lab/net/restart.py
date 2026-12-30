@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate as v  # noqa: E402
 
-PROFILE, SCHEMA = "restart-pilot-v1", 1
+PROFILE, SCHEMA = "restart-pilot-v1", 2
 SLOTS = {"phone": 800, "witness": 950}
 HORIZON = 60.0          # seconds scored after the action
 WINDOW = 50             # consecutive good slots that show service is back
@@ -89,7 +89,7 @@ def match_traffic(report, data, meta):
     phone_rx = v.echoes(report, data["sent-phone"], phone, phone_end)
     witness_rx = v.echoes(report, data["sent-witness"], witness, witness_end)
     first_any = min(r["mono"] for r in [*phone.values(), *witness.values()])
-    last = max(r["mono"] for r in phone.values())
+    last = max(r["done"] for r in phone.values())
 
     ready = [r for r in data["endpoint"] if r["event"] == "ready"]
     if len(ready) != 1 or ready[0]["mono"] > first_any:

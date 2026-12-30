@@ -45,18 +45,25 @@ def send(dest, run, stream, ifname, slots):
     s.bind((source, 0))
     s.setblocking(False)
 
+    # stall: the longest time between two looks at the socket. A reply read late
+    # because this process was paused must not read as a slow or lost path.
+    stall, looked, echoes = 0.0, time.monotonic(), 0
+
     def receive_until(when):
+        nonlocal stall, looked, echoes
         while True:
-            wait = when - time.monotonic()
-            if wait <= 0:
+            ready = select.select([s], [], [], max(0.0, min(when - time.monotonic(), INTERVAL)))[0]
+            now = time.monotonic()
+            stall, looked = max(stall, now - looked), now
+            if ready:
+                try:
+                    data, peer = s.recvfrom(2048)
+                except OSError:
+                    continue
+                emit("rx", token=data.decode(errors="replace"), peer=peer[0], peer_port=peer[1])
+                echoes += 1
+            elif now >= when:
                 return
-            if not select.select([s], [], [], wait)[0]:
-                return
-            try:
-                data, peer = s.recvfrom(2048)
-            except OSError:
-                continue
-            emit("rx", token=data.decode(errors="replace"), peer=peer[0], peer_port=peer[1])
 
     start = time.monotonic() + 0.2
     emit("start", stream=stream, src=source, sport=s.getsockname()[1], slots=slots,
@@ -79,7 +86,8 @@ def send(dest, run, stream, ifname, slots):
         done = time.monotonic()
         emit("tx", token=token, seq=seq, planned=planned, mono=now, done=done, wall=wall, status=status, error=error)
     receive_until(start + slots * INTERVAL + DRAIN)
-    emit("end")
+    # echoes lets a reader notice a reply line missing from the saved output.
+    emit("end", stall=stall, echoes=echoes)
 
 
 def udp_packet(packet):

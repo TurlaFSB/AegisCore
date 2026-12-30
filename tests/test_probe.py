@@ -25,8 +25,14 @@ class Sender(unittest.TestCase):
     def test_a_slow_send_does_not_move_the_recorded_clock(self):
         out = subprocess.run([sys.executable, "-I", "-c", SLOW_SEND, str(PROBE)],
                              capture_output=True, text=True, timeout=30, check=True).stdout
-        offsets = [r["wall"] - r["mono"] for r in map(json.loads, out.splitlines()) if r["event"] == "tx"]
+        rows = [json.loads(line) for line in out.splitlines()]
+        tx = [r for r in rows if r["event"] == "tx"]
+        offsets = [r["wall"] - r["mono"] for r in tx]
         self.assertEqual(len(offsets), 2)
+        # The end of the send is recorded, and a paused sender says so.
+        self.assertTrue(all(r["done"] - r["mono"] >= 0.5 for r in tx if r["status"] == "sent"))
+        self.assertGreaterEqual(rows[-1]["stall"], 0.5)
+        self.assertEqual(rows[-1]["echoes"], sum(r["event"] == "rx" for r in rows))
         start = json.loads(out.splitlines()[0])
         for offset in offsets:
             self.assertLess(abs(offset - (start["wall"] - start["mono"])), 0.1)

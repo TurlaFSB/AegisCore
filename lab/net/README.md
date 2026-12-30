@@ -38,7 +38,7 @@ All networks except n6 are `internal`. n6 cannot be: Docker then drops packets c
 
 The witness (on n6) and the phone each send one numbered probe every 100 ms, without waiting for replies. After about 8 s the UPF tunnel device is taken down for about 8 s, then restored. Capture runs at the gNB and records GTP-U in both directions.
 
-`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, unbroken capture health, and wall minus monotonic time that varies by at most 0.5 s across all records. Every send must end within its 100 ms slot, a reply that is on time only if counted from the end of its send is ambiguous, and every echo needs an endpoint receipt between its send and its reply. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or planned and sent on different sides of that margin, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
+`validate.py` then reads only the saved records. It first checks the records themselves: strict JSON with exactly the expected fields, the full 450 and 600 slot lists on a 100 ms grid, times in a possible order, unbroken capture health, and wall minus monotonic time that varies by at most 0.5 s across all records. Every send call must return within its 100 ms slot (this bounds when the probe left; it is not the time it left), each sender's records must be in an order one process could write them, it must have looked at its socket at least every 250 ms, and it must have saved as many reply lines as it counted. Also, a reply that is on time only if counted from the end of its send is ambiguous, and every echo needs an endpoint receipt between its send and its reply. Any fault there gives INCONCLUSIVE, whatever the path appears to show. Probes within 0.5 s of a tunnel command, or whose planned time, send start and send end do not fall in the same phase, are not judged for success, though duplicates and wrong sources still count. Each other phase needs at least 50. `python3 -m unittest discover -s tests` runs the damaged-record cases without Docker.
 
 | Phase | Required for every probe |
 |---|---|
@@ -48,7 +48,7 @@ The witness (on n6) and the phone each send one numbered probe every 100 ms, wit
 
 It also requires no local send errors or skipped slots, 99th percentile send lateness of 20 ms or less, and a capture that reports at least every 1.5 s with no dropped or unreadable packets. After a PASS the script changes one captured probe number in a copy of the records; the check must reject that copy.
 
-Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict, whether the container list and service logs were saved, and the teardown separately. `report.json` is written before the logs are saved and the lab is torn down, so only `summary.txt` says whether a run counts. A run with unsaved logs, an interrupted run, a validator result without its matching report, or a failed self-check is INCONCLUSIVE, never PASS or FAIL.
+Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict, whether the container list and service logs were saved, and the teardown separately. `report.json` is written before the logs are saved and the lab is torn down, so it does not say on its own whether a run counts. Use a run only if `summary.txt` is complete, its exit status matches its verdict, `evidence=ok` and `cleanup=ok`, and the report names the same run. `evidence=ok` means the log commands succeeded, not that every service's log is complete; check `services.log` before relying on a service having logged nothing. `routes.txt` is for diagnosis; isolation rests on the lookups. A run with unsaved logs, an interrupted run, a validator result without its matching report, or a failed self-check is INCONCLUSIVE, never PASS or FAIL.
 
 ## Restart pilot
 
@@ -66,8 +66,6 @@ The phone sends for 80 s and the witness for 95 s. About 15 s after the phone st
 - It also lists when the SMF logged a missed heartbeat, an association and a restoration attempt, and counts PDU session establishments logged by the UE. A logged attempt does not show that restoration succeeded.
 
 The result is MEASURED or INCONCLUSIVE, never PASS or FAIL. A failed probe before the action, an unhealthy witness, a lost radio link anywhere in the run, a reply from the wrong peer, an echo without its endpoint receipt and N3 records, UPF start times that do not fit the command (or change again afterwards), or any record fault of the rehearsal gives INCONCLUSIVE. A sham with losses is still MEASURED. Nothing here shows that a data session survived.
-
-One gap is known: a line missing from the phone sender's own output looks the same as a lost echo.
 
 ## Evidence
 

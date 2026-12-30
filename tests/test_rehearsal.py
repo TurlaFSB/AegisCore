@@ -46,10 +46,15 @@ def clean():
                     capture.append(event("gtpu", t + (0.002 if out else 0.006), token=token, outgoing=out,
                                          outer_src=a, outer_dst=b, inner_src=x, inner_dst=y,
                                          inner_sport=j, inner_dport=k, teid="00000001"))
-        rows.append(event("end", t + 1.6))
+        rows.append(event("end", t + 1.6, stall=0.101, echoes=sum(r["event"] == "rx" for r in rows)))
     endpoint.sort(key=lambda r: r["mono"])
     capture.sort(key=lambda r: r["mono"])
     return meta, {"sent-phone": phone, "sent-witness": witness, "endpoint": endpoint, "capture": capture}
+
+
+def in_written_order(rows):
+    """Put a sender's records in the order it would have written them."""
+    rows[1:-1] = sorted(rows[1:-1], key=lambda r: r["done"] if r["event"] == "tx" else r["mono"])
 
 
 def damage(case, meta, data):
@@ -72,6 +77,7 @@ def damage(case, meta, data):
     elif case in ("late", "within_deadline", "past_deadline"):
         lag = {"late": 1.2, "within_deadline": 0.999, "past_deadline": 1.001}[case]
         first_rx.update(event("rx", first_tx["mono"] + lag))
+        in_written_order(p)
     elif case.startswith("clock_"):
         step, since = {"clock_forward": (2.5, 120), "clock_back": (-1.04, 120),
                        "clock_small": (0.3, 120), "clock_before_probes": (-2.5, 0)}[case]
@@ -97,9 +103,12 @@ def damage(case, meta, data):
     elif case in ("stalled_send", "slow_send"):
         last = next(r for r in p if r.get("seq") == 449)
         last["done"] = last["planned"] + (0.6 if case == "stalled_send" else 0.05)
+        next(r for r in p if r.get("token") == last["token"] and r["event"] == "rx").update(
+            event("rx", last["done"] + 0.001))
     elif case == "ambiguous_reply":
         first_tx["done"] = first_tx["mono"] + 0.015
         first_rx.update(event("rx", first_tx["mono"] + 1.01))
+        in_written_order(p)
     elif case in ("lost_receipt", "lost_witness", "cut_edge_receipt", "bad_time"):
         end = {"lost_witness": " witness 0", "cut_edge_receipt": " phone 79"}.get(case, " phone 0")
         receipt = next(r for r in e if r.get("token", "").endswith(end))
@@ -133,8 +142,27 @@ def damage(case, meta, data):
         e[5]["token"] = "aegis"
     elif case == "wrong_peer":
         first_rx["peer"] = "1.2.3.4"
-    elif case == "missing_rx":
+    elif case in ("missing_rx", "dropped_line"):
         p.remove(first_rx)
+        if case == "missing_rx":  # never received, so the sender did not count it
+            p[-1]["echoes"] -= 1
+    elif case == "rx_first":
+        p[1], p[2] = p[2], p[1]
+    elif case == "stalled_reader":
+        p[-1]["stall"] = 1.1
+    elif case in ("p99_limit", "slot_limit"):
+        for r in [r for r in p if r["event"] == "tx"][445 if case == "p99_limit" else 449:]:
+            r["done"] = r["planned"] + (0.02 if case == "p99_limit" else 0.1)
+            next(x for x in p if x.get("token") == r["token"] and x["event"] == "rx").update(
+                event("rx", r["done"] + 0.001))
+        in_written_order(p)
+    elif case == "short_capture":
+        next(r for r in p if r.get("seq") == 449)["done"] += 0.05
+        rx = next(r for r in p if r.get("token", "").endswith(" phone 449") and r["event"] == "rx")
+        rx.update(event("rx", rx["mono"] + 0.05))
+        c[:] = [r for r in c if not (r["event"] == "health" and r["mono"] > 147)]
+        c.append(event("health", 147.91, drops=0, unparsed=0))
+        c.sort(key=lambda r: r["mono"])
     elif case == "bad_meta":
         meta["transitions"]["up_after"] = "soon"
     elif case not in ("clean", "truncated", "duplicate_key"):
@@ -157,7 +185,9 @@ CASES = {
     "endpoint_token": (2, "E_UNKNOWN_TOKEN"), "bad_meta": (2, "E_META"),
     "stalled_send": (2, "E_PHONE_LATE"), "slow_send": (0, None), "ambiguous_reply": (2, "E_SEND_TIMING"),
     "lost_receipt": (2, "E_RECEIPT"), "lost_witness": (2, "E_RECEIPT"), "cut_edge_receipt": (2, "E_RECEIPT"),
-    "bad_time": (2, "E_RECEIPT"), "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
+    "bad_time": (2, "E_RECEIPT"), "dropped_line": (2, "E_PHONE_COUNT"), "rx_first": (2, "E_PHONE_ORDER"),
+    "stalled_reader": (2, "E_PHONE_STALL"), "p99_limit": (0, None), "slot_limit": (2, "E_PHONE_LATE"),
+    "short_capture": (2, "E_CAPTURE_GAP"), "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
 }
 
 

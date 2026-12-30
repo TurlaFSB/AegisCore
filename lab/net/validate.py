@@ -17,7 +17,7 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-PROFILE, SCHEMA = "rehearsal-v1", 1
+PROFILE, SCHEMA = "rehearsal-v1", 2
 SLOTS = {"phone": 450, "witness": 600}
 INTERVAL, START_LEAD, DRAIN = 0.1, 0.2, 1.5
 ENDPOINT, GNB, UPF, WITNESS = "10.100.5.10", "10.100.2.2", "10.100.2.7", "10.100.5.11"
@@ -27,6 +27,7 @@ GUARD = 0.5            # seconds excluded on each side of a tunnel command
 DEADLINE = 1.0         # an echo later than this does not count
 MIN_SLOTS = 50         # required in each judged phase
 MAX_P99_LATE = 0.020
+MAX_STALL = 0.25       # 100 ms socket wait plus room for scheduling
 MAX_HEALTH_GAP = 1.5
 MAX_CLOCK_SHIFT = 0.5   # seconds the wall clock may move against the monotonic clock
 MAX_FILE, MAX_RECORD = 16 * 1024 * 1024, 32 * 1024
@@ -37,7 +38,7 @@ PROBE = {
     "start": {"stream": TEXT, "src": TEXT, "sport": COUNT, "slots": COUNT, "ifindex": COUNT},
     "tx": {"token": TEXT, "seq": COUNT, "planned": NUMBER, "done": NUMBER, "status": TEXT, "error": MAYBE_TEXT},
     "rx": {"token": TEXT, "peer": TEXT, "peer_port": COUNT},
-    "end": {},
+    "end": {"stall": NUMBER, "echoes": COUNT},
 }
 KINDS = {
     "sent-phone": PROBE,
@@ -187,13 +188,27 @@ def ledger(report, rows, stream, run_id, source, slots=None):
         problem(f"E_{code}_GRID: first slot does not follow the start record")
     if any(abs(r["planned"] - first - r["seq"] * INTERVAL) > EPSILON for r in tx):
         problem(f"E_{code}_GRID: slots are not on the 100 ms grid")
-    late = [r["done"] - r["planned"] for r in tx]
+    late = [round(r["done"] - r["planned"], 6) for r in tx]  # limits are exact, not float noise
     if any(r["mono"] < r["planned"] - EPSILON or r["done"] < r["mono"] for r in tx) or max(late) >= INTERVAL:
         problem(f"E_{code}_LATE: a send started before its slot or ended a whole slot late")
     if sorted(late)[math.ceil(0.99 * len(late)) - 1] > MAX_P99_LATE:
         problem(f"E_{code}_LATE: p99 send lateness above {MAX_P99_LATE * 1000:.0f} ms")
-    if any(b["mono"] < a["mono"] for a, b in zip(tx, tx[1:])) or tx[0]["mono"] < start["mono"]:
-        problem(f"E_{code}_ORDER: send times go backwards")
+    # One process wrote this file in order: its times cannot go back, and it
+    # cannot read a reply before the send of that probe has returned.
+    floor, sent = start["mono"], set()
+    for r in rows[1:]:
+        if r["mono"] < floor - EPSILON or (r["event"] == "rx" and r["token"] not in sent):
+            problem(f"E_{code}_ORDER: records are not in the order one sender could write them")
+            break
+        if r["event"] == "tx":
+            sent.add(r["token"])
+            floor = r["done"]
+        else:
+            floor = r["mono"]
+    if end["echoes"] != kinds.count("rx"):
+        problem(f"E_{code}_COUNT: {kinds.count('rx')} reply lines saved, the sender wrote {end['echoes']}")
+    if not 0 <= end["stall"] <= MAX_STALL:
+        problem(f"E_{code}_STALL: the sender did not look at its socket for {end['stall']:.3f} s")
     if end["mono"] < tx[-1]["planned"] + INTERVAL + DRAIN - EPSILON or end["mono"] < max(r["mono"] for r in rows):
         problem(f"E_{code}_BOUNDS: the sender ended before its drain finished")
     return start, end, {r["token"]: r for r in tx}
@@ -222,7 +237,7 @@ def check_receipts(report, sent, replies, arrived):
     """An echo needs an endpoint receipt between its send and its reply."""
     for token, lags in replies.items():
         sent_at = sent[token]["mono"]
-        if not any(sent_at <= when <= sent_at + lags[0] for when in arrived.get(token, [])):
+        if not any(sent_at <= when <= sent_at + min(lags) for when in arrived.get(token, [])):
             report.evidence.append(f"E_RECEIPT: echo without a matching endpoint receipt for {token!r}")
 
 
@@ -263,7 +278,7 @@ def judge(run, report):
     phone_rx = echoes(report, data["sent-phone"], phone, phone_end)
     witness_rx = echoes(report, data["sent-witness"], witness, witness_end)
     first = min(r["mono"] for r in phone.values())
-    last = max(r["mono"] for r in phone.values())
+    last = max(r["done"] for r in phone.values())  # the latest the last probe can have left
     first_any = min(first, min(r["mono"] for r in witness.values()))
 
     ready = [r for r in data["endpoint"] if r["event"] == "ready"]
@@ -322,9 +337,9 @@ def judge(run, report):
 
     totals = {name: Counter() for name in ("base", "cut", "restored", "transition")}
     for token, row in phone.items():
-        # A slot planned on one side of a boundary and sent on the other is not judged.
+        # Planned, send start and send end must all agree, or the slot is not judged.
         name = phase(row["planned"])
-        if phase(row["mono"]) != name:
+        if phase(row["mono"]) != name or phase(row["done"]) != name:
             name = "transition"
         lags = phone_rx.get(token, [])
         got = received.get(token, [])
