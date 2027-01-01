@@ -108,6 +108,7 @@ def match_traffic(report, data, meta):
 
     v.check_capture_health(report, data["capture"], first_any, last)
     up, down = defaultdict(int), defaultdict(int)
+    down_at = defaultdict(list)
     for r in data["capture"]:
         if r["event"] != "gtpu":
             continue
@@ -125,6 +126,7 @@ def match_traffic(report, data, meta):
             up[token] += 1
         elif shape == (False, v.UPF, v.GNB, v.ENDPOINT, ue) and ports == (v.PORT, phone_start["sport"]):
             down[token] += 1
+            down_at[token].append(r["mono"])
         else:
             report.path.append(f"E_SHAPE: wrong direction or addresses for {token!r}")
 
@@ -141,6 +143,9 @@ def match_traffic(report, data, meta):
         lags, got = phone_rx.get(token, []), received.get(token, [])
         if lags and not ((ue, phone_start["sport"]) in [e[1:] for e in got] and up[token] and down[token]):
             problem(f"E_CONTRADICT: echoed without a matching receipt and N3 record {token!r}")
+        if lags:
+            v.check_downlink(report, token, row["mono"], min(lags), got,
+                             (ue, phone_start["sport"]), down_at[token])
         if len(lags) > 1 or len(got) > 1 or up[token] > 1 or down[token] > 1:
             report.path.append(f"E_DUPLICATE: {token!r} seen more than once")
         if any(entry[1:] != (ue, phone_start["sport"]) for entry in got):

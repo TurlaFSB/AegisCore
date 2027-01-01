@@ -61,9 +61,15 @@ def in_written_order(rows):
 def damage(case, meta, data):
     p, w, e, c = (data[k] for k in ("sent-phone", "sent-witness", "endpoint", "capture"))
     up = next(r for r in c if r.get("outgoing"))
+    down = next(r for r in c if r.get("outgoing") is False)
     cut = next(r for r in p if r.get("seq") == 110)
     first_tx, first_rx = p[1], p[2]
-    if case == "swap":
+    if case in ("early_downlink", "late_downlink"):
+        down["mono"] += -0.004 if case == "early_downlink" else 0.02
+        c.sort(key=lambda r: r["mono"])
+    elif case == "direction":
+        down["pkttype"] = 4
+    elif case == "swap":
         up["token"] = up["token"][:-1] + "999999"
     elif case == "duplicate":
         c.insert(c.index(up), dict(up))
@@ -191,6 +197,8 @@ CASES = {
     "stalled_send": (2, "E_PHONE_LATE"), "slow_send": (0, None), "ambiguous_reply": (2, "E_SEND_TIMING"),
     "lost_receipt": (2, "E_RECEIPT"), "lost_witness": (2, "E_RECEIPT"), "cut_edge_receipt": (2, "E_RECEIPT"),
     "bad_time": (2, "E_RECEIPT"), "dropped_line": (2, "E_PHONE_COUNT"), "rx_first": (2, "E_PHONE_ORDER"),
+    "early_downlink": (2, "E_DOWN_CAUSAL"), "late_downlink": (0, None),
+    "direction": (2, "E_CAPTURE_DIRECTION"),
     "socket_error": (2, "E_PHONE_SOCKET"), "early_capture": (2, "E_CAUSAL"),
     "stalled_reader": (2, "E_PHONE_STALL"), "p99_limit": (0, None), "slot_limit": (2, "E_PHONE_LATE"),
     "short_capture": (2, "E_CAPTURE_GAP"), "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),

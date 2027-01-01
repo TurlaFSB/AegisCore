@@ -127,6 +127,9 @@ def records(run, name, digests=None):
         fields = dict(fields, event=TEXT, mono=NUMBER, wall=NUMBER)
         if set(row) != set(fields) or not all(is_kind(row[k], kind) for k, kind in fields.items()):
             raise Bad(f"E_FIELDS: {where} has missing, extra or mistyped fields")
+        # Linux packet type 4 is a frame this host sent.
+        if row["event"] == "gtpu" and row["outgoing"] != (row["pkttype"] == 4):
+            raise Bad(f"E_CAPTURE_DIRECTION: {where} contradicts its own packet type")
         rows.append(row)
     return rows
 
@@ -245,6 +248,13 @@ def check_receipts(report, sent, replies, received, source):
             report.evidence.append(f"E_RECEIPT: echo without a matching endpoint receipt for {token!r}")
 
 
+def check_downlink(report, token, sent_at, lag, receipts, source, seen):
+    """A downlink supports an echo only if it was not seen before the endpoint had the probe."""
+    got = [when for when, src, sport in receipts if sent_at <= when <= sent_at + lag and (src, sport) == source]
+    if got and seen and max(seen) < min(got):
+        report.evidence.append(f"E_DOWN_CAUSAL: downlink seen only before the endpoint receipt of {token!r}")
+
+
 def check_capture_health(report, cap, first_send, last_send):
     problem = report.evidence.append
     ready = [r for r in cap if r["event"] == "ready"]
@@ -305,6 +315,7 @@ def judge(run, report):
     check_capture_health(report, data["capture"], first_any, last)
 
     up, down = defaultdict(int), defaultdict(int)
+    down_at = defaultdict(list)
     for r in data["capture"]:
         if r["event"] != "gtpu":
             continue
@@ -322,6 +333,7 @@ def judge(run, report):
             up[token] += 1
         elif shape == (False, UPF, GNB, ENDPOINT, ue) and ports == (PORT, phone_start["sport"]):
             down[token] += 1
+            down_at[token].append(r["mono"])
         else:
             report.path.append(f"E_SHAPE: wrong direction or addresses for {token!r}")
 
@@ -355,6 +367,9 @@ def judge(run, report):
         if any(entry[1:] != (ue, phone_start["sport"]) for entry in got):
             report.path.append(f"E_SOURCE: {name}: endpoint saw the wrong source for {token!r}")
         if name in ("base", "restored"):
+            if lags:
+                check_downlink(report, token, row["mono"], min(lags), got,
+                               (ue, phone_start["sport"]), down_at[token])
             if not lags or lags[0] > DEADLINE:
                 report.path.append(f"E_ECHO: {name}: no timely echo for {token!r}")
             if not got:

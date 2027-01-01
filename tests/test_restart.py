@@ -163,6 +163,20 @@ class Restart(unittest.TestCase):
         self.assertEqual(report["verdict"], "INCONCLUSIVE")
         self.assertTrue(any(line.startswith("E_RECEIPT") for line in report["evidence"]), report["evidence"][:3])
 
+    def test_a_downlink_must_not_precede_the_receipt_it_answers(self):
+        def down(**change):
+            def apply(meta, data, logs):
+                row = next(r for r in data["capture"] if r["event"] == "gtpu" and not r["outgoing"])
+                row["mono"] += change.get("shift", 0)
+                row["pkttype"] = change.get("pkttype", row["pkttype"])
+                data["capture"].sort(key=lambda r: r["mono"])
+            return apply
+
+        for change, code in ((down(shift=-0.004), "E_DOWN_CAUSAL"), (down(pkttype=4), "E_CAPTURE_DIRECTION")):
+            report = self.run_script("sham", None, change)
+            self.assertTrue(any(line.startswith(code) for line in report["evidence"]), report["evidence"][:3])
+        self.assertEqual(self.run_script("sham", None, down(shift=0.02))["verdict"], "MEASURED")
+
     def test_losses_in_flight_at_the_action_are_counted(self):
         report = self.run_script("sham", (116.7, 116.9))
         self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
