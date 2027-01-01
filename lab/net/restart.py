@@ -94,7 +94,7 @@ def match_traffic(report, data, meta):
     ready = [r for r in data["endpoint"] if r["event"] == "ready"]
     if len(ready) != 1 or ready[0]["mono"] > first_any:
         problem("E_ENDPOINT_READY: need one endpoint ready record before traffic")
-    received, arrived = defaultdict(list), defaultdict(list)
+    received = defaultdict(list)  # token -> (mono, src, sport)
     for r in data["endpoint"]:
         if r["event"] != "received":
             continue
@@ -102,10 +102,9 @@ def match_traffic(report, data, meta):
         if row is None or r["mono"] < row["mono"]:
             problem(f"E_CAUSAL: endpoint receipt without an earlier send {r['token']!r}")
         else:
-            received[r["token"]].append((r["src"], r["sport"]))
-            arrived[r["token"]].append(r["mono"])
-    v.check_receipts(report, phone, phone_rx, arrived)
-    v.check_receipts(report, witness, witness_rx, arrived)
+            received[r["token"]].append((r["mono"], r["src"], r["sport"]))
+    v.check_receipts(report, phone, phone_rx, received, (ue, phone_start["sport"]))
+    v.check_receipts(report, witness, witness_rx, received, (v.WITNESS, witness_start["sport"]))
 
     v.check_capture_health(report, data["capture"], first_any, last)
     up, down = defaultdict(int), defaultdict(int)
@@ -134,17 +133,17 @@ def match_traffic(report, data, meta):
         problem("E_WITNESS_COVER: witness does not cover the whole phone interval")
     for token in witness:
         lags, got = witness_rx.get(token, []), received.get(token, [])
-        if len(lags) != 1 or lags[0] > v.DEADLINE or got != [(v.WITNESS, witness_start["sport"])]:
+        if len(lags) != 1 or lags[0] > v.DEADLINE or [e[1:] for e in got] != [(v.WITNESS, witness_start["sport"])]:
             problem(f"E_WITNESS_PATH: the endpoint or its network was not healthy at {token!r}")
 
     rows = []
     for token, row in phone.items():
         lags, got = phone_rx.get(token, []), received.get(token, [])
-        if lags and not ((ue, phone_start["sport"]) in got and up[token] and down[token]):
+        if lags and not ((ue, phone_start["sport"]) in [e[1:] for e in got] and up[token] and down[token]):
             problem(f"E_CONTRADICT: echoed without a matching receipt and N3 record {token!r}")
         if len(lags) > 1 or len(got) > 1 or up[token] > 1 or down[token] > 1:
             report.path.append(f"E_DUPLICATE: {token!r} seen more than once")
-        if any(entry != (ue, phone_start["sport"]) for entry in got):
+        if any(entry[1:] != (ue, phone_start["sport"]) for entry in got):
             report.path.append(f"E_SOURCE: endpoint saw the wrong source for {token!r}")
         first = min(lags, default=None)  # the earliest copy, whatever the file order
         good = first is not None and first <= v.DEADLINE

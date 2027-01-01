@@ -236,11 +236,12 @@ def echoes(report, rows, sent, end):
     return found
 
 
-def check_receipts(report, sent, replies, arrived):
-    """An echo needs an endpoint receipt between its send and its reply."""
+def check_receipts(report, sent, replies, received, source):
+    """An echo needs one endpoint receipt from its sender, between its send and its reply."""
     for token, lags in replies.items():
         sent_at = sent[token]["mono"]
-        if not any(sent_at <= when <= sent_at + min(lags) for when in arrived.get(token, [])):
+        if not any(sent_at <= when <= sent_at + min(lags) and (src, sport) == source
+                   for when, src, sport in received.get(token, [])):
             report.evidence.append(f"E_RECEIPT: echo without a matching endpoint receipt for {token!r}")
 
 
@@ -287,7 +288,7 @@ def judge(run, report):
     ready = [r for r in data["endpoint"] if r["event"] == "ready"]
     if len(ready) != 1 or ready[0]["mono"] > first_any:
         report.evidence.append("E_ENDPOINT_READY: need one endpoint ready record before traffic")
-    received, arrived = defaultdict(list), defaultdict(list)
+    received = defaultdict(list)  # token -> (mono, src, sport)
     for r in data["endpoint"]:
         if r["event"] != "received":
             continue
@@ -297,10 +298,9 @@ def judge(run, report):
         elif r["mono"] < row["mono"]:
             report.evidence.append(f"E_CAUSAL: endpoint receipt before the send of {r['token']!r}")
         else:
-            received[r["token"]].append((r["src"], r["sport"]))
-            arrived[r["token"]].append(r["mono"])
-    check_receipts(report, phone, phone_rx, arrived)
-    check_receipts(report, witness, witness_rx, arrived)
+            received[r["token"]].append((r["mono"], r["src"], r["sport"]))
+    check_receipts(report, phone, phone_rx, received, (ue, phone_start["sport"]))
+    check_receipts(report, witness, witness_rx, received, (WITNESS, witness_start["sport"]))
 
     check_capture_health(report, data["capture"], first_any, last)
 
@@ -352,7 +352,7 @@ def judge(run, report):
             report.path.append(f"E_DUPLICATE: {name}: {token!r} delivered more than once")
         if up[token] > 1 or down[token] > 1:
             report.path.append(f"E_DUPLICATE_N3: {name}: {token!r} seen more than once on N3")
-        if any(entry != (ue, phone_start["sport"]) for entry in got):
+        if any(entry[1:] != (ue, phone_start["sport"]) for entry in got):
             report.path.append(f"E_SOURCE: {name}: endpoint saw the wrong source for {token!r}")
         if name in ("base", "restored"):
             if not lags or lags[0] > DEADLINE:
@@ -377,7 +377,7 @@ def judge(run, report):
     for token in witness:
         lags = witness_rx.get(token, [])
         got = received.get(token, [])
-        if any(entry != (WITNESS, witness_start["sport"]) for entry in got):
+        if any(entry[1:] != (WITNESS, witness_start["sport"]) for entry in got):
             report.evidence.append(f"E_WITNESS_SOURCE: receipt is not from the witness at {token!r}")
         if len(got) > 1:
             report.path.append(f"E_WITNESS_PATH: repeated delivery at {token!r}")

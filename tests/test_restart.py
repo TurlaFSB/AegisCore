@@ -150,6 +150,19 @@ class Restart(unittest.TestCase):
         report = self.run_script("sham", None, second)
         self.assertTrue(any(line.startswith("E_SOURCE") for line in report["anomalies"]), report["anomalies"][:3])
 
+    def test_one_receipt_must_show_both_time_and_source(self):
+        # A wrong-source receipt before the echo and a right-source one after it
+        # must not be combined to justify that echo.
+        def split(meta, data, logs):
+            row = next(r for r in data["endpoint"] if " phone " in r.get("token", ""))
+            data["endpoint"].append(dict(row, mono=row["mono"] + 0.05, wall=row["wall"] + 0.05))
+            row["sport"] += 1
+            data["endpoint"].sort(key=lambda r: r["mono"])
+
+        report = self.run_script("sham", None, split)
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertTrue(any(line.startswith("E_RECEIPT") for line in report["evidence"]), report["evidence"][:3])
+
     def test_losses_in_flight_at_the_action_are_counted(self):
         report = self.run_script("sham", (116.7, 116.9))
         self.assertEqual(report["verdict"], "MEASURED", report["evidence"][:3])
