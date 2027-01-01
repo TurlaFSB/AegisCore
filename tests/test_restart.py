@@ -209,9 +209,16 @@ class Restart(unittest.TestCase):
             "E_CAUSAL": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "gtpu").update(mono=100),
             "E_CAPTURE_DROP": lambda m, d, g: next(r for r in d["capture"] if r["event"] == "health").update(drops=1),
         }
+        def in_order(change):
+            def apply(meta, data, logs):
+                change(meta, data, logs)
+                for name in ("endpoint", "capture"):
+                    data[name].sort(key=lambda r: r["mono"])
+            return apply
+
         for reason, change in cases.items():
             with self.subTest(reason):
-                report = self.run_script(change=change)
+                report = self.run_script(change=in_order(change))
                 self.assertEqual(report["verdict"], "INCONCLUSIVE")
                 self.assertTrue(any(line.startswith(reason) for line in report["evidence"]), report["evidence"][:3])
 

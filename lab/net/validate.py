@@ -131,6 +131,9 @@ def records(run, name, digests=None):
         if row["event"] == "gtpu" and row["outgoing"] != (row["pkttype"] == 4):
             raise Bad(f"E_CAPTURE_DIRECTION: {where} contradicts its own packet type")
         rows.append(row)
+    # One process writes each of these files, stamping every record as it writes it.
+    if name in ("endpoint", "capture") and any(b["mono"] < a["mono"] for a, b in zip(rows, rows[1:])):
+        raise Bad(f"E_FILE_ORDER: {name}.ndjson records are out of time order")
     return rows
 
 

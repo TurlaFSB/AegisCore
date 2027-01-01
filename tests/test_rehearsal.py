@@ -64,7 +64,12 @@ def damage(case, meta, data):
     down = next(r for r in c if r.get("outgoing") is False)
     cut = next(r for r in p if r.get("seq") == 110)
     first_tx, first_rx = p[1], p[2]
-    if case in ("early_downlink", "late_downlink"):
+    if case in ("receipt_moved", "witness_receipt_moved"):
+        name = " phone 0" if case == "receipt_moved" else " witness 0"
+        row = next(r for r in e if r.get("token", "").endswith(name))
+        e.remove(row)
+        e.append(row)
+    elif case in ("early_downlink", "late_downlink"):
         down["mono"] += -0.004 if case == "early_downlink" else 0.02
         c.sort(key=lambda r: r["mono"])
     elif case == "direction":
@@ -140,6 +145,7 @@ def damage(case, meta, data):
         p[-1]["mono"] = 103
     elif case == "stale_ready":
         c.append(event("ready", 104, ifname="eth9"))
+        c.sort(key=lambda r: r["mono"])
     elif case == "sparse":
         w[0]["slots"] = 2
         w[:] = w[:3] + [w[-1]]
@@ -159,6 +165,7 @@ def damage(case, meta, data):
         p[-1]["errors"] = 1
     elif case == "early_capture":
         next(r for r in data["capture"] if r["event"] == "gtpu")["mono"] -= 0.2
+        c.sort(key=lambda r: r["mono"])
     elif case == "stalled_reader":
         p[-1]["stall"] = 1.1
     elif case in ("p99_limit", "slot_limit"):
@@ -199,6 +206,7 @@ CASES = {
     "bad_time": (2, "E_RECEIPT"), "dropped_line": (2, "E_PHONE_COUNT"), "rx_first": (2, "E_PHONE_ORDER"),
     "early_downlink": (2, "E_DOWN_CAUSAL"), "late_downlink": (0, None),
     "direction": (2, "E_CAPTURE_DIRECTION"),
+    "receipt_moved": (2, "E_FILE_ORDER"), "witness_receipt_moved": (2, "E_FILE_ORDER"),
     "socket_error": (2, "E_PHONE_SOCKET"), "early_capture": (2, "E_CAUSAL"),
     "stalled_reader": (2, "E_PHONE_STALL"), "p99_limit": (0, None), "slot_limit": (2, "E_PHONE_LATE"),
     "short_capture": (2, "E_CAPTURE_GAP"), "duplicate_key": (2, "E_PARSE"), "truncated": (2, "E_PARSE"),
