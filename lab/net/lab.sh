@@ -126,6 +126,12 @@ dc up -d --wait mongo
 dc exec -T mongo mongosh --quiet /add-subscriber.js | tee "$run/subscriber.txt"
 dc up -d nrf scp ausf udm udr pcf nssf bsf amf upf smf endpoint endpoint-route witness witness-route
 wait_for 60 "the SMF and UPF association" logged smf 'PFCP associated'
+# Started before the phone attaches, so the session setup is recorded. Diagnostic: never stops a run.
+if dc up -d n4; then
+    for _ in {1..20}; do logged n4 '"event": "ready"' && break; sleep 1; done
+else
+    echo "WARNING: N4 recorder not started"
+fi
 say "radio"
 dc up -d gnb
 wait_for 60 "the gNB setup" logged gnb 'NG Setup procedure is successful'
@@ -261,6 +267,12 @@ else
           restart: {arm: $arm, before: $before, after: $after, started_before: $sb, started_after: $sa, started_end: $se}}' >"$run/meta.json"
     save_links after
     check_isolation
+fi
+
+if dc logs --no-color --no-log-prefix n4 >"$run/n4.ndjson"; then
+    python3 -I "$here/n4.py" report "$run" 2>&1 | tee "$run/n4.txt" || echo "WARNING: no N4 report"
+else
+    echo "WARNING: N4 records not saved"
 fi
 
 say "offline check"

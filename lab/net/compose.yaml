@@ -101,6 +101,16 @@ services:
       n2: {ipv4_address: 10.100.1.2}
       n3: {ipv4_address: 10.100.2.2}
       radio: {ipv4_address: 10.100.4.2}
+  # Diagnostic only: records SMF-UPF messages; see n4.py. No verdict depends on it.
+  n4:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    pull_policy: never
+    labels: {aegis.lab: net}
+    network_mode: service:smf
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    volumes: ['./n4.py:/app/n4.py:ro', './probe.py:/app/probe.py:ro']
+    command: [python, -u, /app/n4.py, record, 10.100.3.4]
   ue:
     image: ${UERANSIM_IMAGE}
     pull_policy: never
