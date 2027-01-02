@@ -175,6 +175,9 @@ class Restart(unittest.TestCase):
         for change, code in ((down(shift=-0.004), "E_DOWN_CAUSAL"), (down(pkttype=4), "E_CAPTURE_DIRECTION")):
             report = self.run_script("sham", None, change)
             self.assertTrue(any(line.startswith(code) for line in report["evidence"]), report["evidence"][:3])
+        report = self.run_script("sham", None, down(pkttype=3))
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertTrue(any(line.startswith("E_CONTRADICT") for line in report["evidence"]))
         self.assertEqual(self.run_script("sham", None, down(shift=0.02))["verdict"], "MEASURED")
 
     def test_losses_in_flight_at_the_action_are_counted(self):

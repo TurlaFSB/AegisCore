@@ -124,7 +124,7 @@ def match_traffic(report, data, meta):
         ports = (r["inner_sport"], r["inner_dport"])
         if shape == (True, v.GNB, v.UPF, ue, v.ENDPOINT) and ports == (phone_start["sport"], v.PORT):
             up[token] += 1
-        elif shape == (False, v.UPF, v.GNB, v.ENDPOINT, ue) and ports == (v.PORT, phone_start["sport"]):
+        elif r["pkttype"] == 0 and shape == (False, v.UPF, v.GNB, v.ENDPOINT, ue) and ports == (v.PORT, phone_start["sport"]):
             down[token] += 1
             down_at[token].append(r["mono"])
         else:

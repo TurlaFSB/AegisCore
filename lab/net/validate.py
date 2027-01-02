@@ -334,7 +334,7 @@ def judge(run, report):
         ports = (r["inner_sport"], r["inner_dport"])
         if shape == (True, GNB, UPF, ue, ENDPOINT) and ports == (phone_start["sport"], PORT):
             up[token] += 1
-        elif shape == (False, UPF, GNB, ENDPOINT, ue) and ports == (PORT, phone_start["sport"]):
+        elif r["pkttype"] == 0 and shape == (False, UPF, GNB, ENDPOINT, ue) and ports == (PORT, phone_start["sport"]):
             down[token] += 1
             down_at[token].append(r["mono"])
         else:
