@@ -217,6 +217,17 @@ wait_for 30 "the witness sender" started sent-witness.ndjson
 dc exec -T phone python /probe.py send 10.100.5.10 "$id" phone uesimtun0 "$phone_slots" >"$run/sent-phone.ndjson" &
 phone_pid=$!
 wait_for 30 "the phone sender" started sent-phone.ndjson
+# A second phone-path stream for closure rules to read, 50 ms off the phone's grid.
+# The phone's probes stay the truth. Diagnostic for now: it never stops a run.
+detector_pid=""
+if [[ $mode == restart ]]; then
+    if anchor=$(grep -m1 '"event": "start"' "$run/sent-phone.ndjson" | jq -er .mono); then
+        dc exec -T phone python /probe.py send 10.100.5.10 "$id" detector uesimtun0 "$phone_slots" "$anchor" >"$run/sent-detector.ndjson" &
+        detector_pid=$!
+    else
+        echo "WARNING: detector not started"
+    fi
+fi
 if [[ $mode == rehearsal ]]; then
     sleep 8
     say "path cut (UPF tunnel device down)"
@@ -246,6 +257,7 @@ else
 fi
 wait "$phone_pid" || die "the phone sender failed"
 wait "$witness_pid" || die "the witness sender failed"
+if [[ -n $detector_pid ]]; then wait "$detector_pid" || echo "WARNING: the detector sender failed"; fi
 sleep 3
 
 events endpoint endpoint.ndjson
@@ -273,6 +285,10 @@ if dc logs --no-color --no-log-prefix n4 >"$run/n4.ndjson"; then
     python3 -I "$here/n4.py" report "$run" 2>&1 | tee "$run/n4.txt" || echo "WARNING: no N4 report"
 else
     echo "WARNING: N4 records not saved"
+fi
+
+if [[ $mode == restart ]]; then
+    python3 -I "$here/detector.py" "$run" 2>&1 | tee "$run/detector.txt" || echo "WARNING: no detector report"
 fi
 
 say "offline check"

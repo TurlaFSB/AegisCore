@@ -75,6 +75,10 @@ The phone sends for 80 s and the witness for 95 s. About 15 s after the phone st
 
 The result is MEASURED or INCONCLUSIVE, never PASS or FAIL. A failed probe before the action, an unhealthy witness, a lost radio link anywhere in the run, a reply from the wrong peer, an echo without its endpoint receipt and N3 records, UPF start times that do not fit the command (or change again afterwards), or any record fault of the rehearsal gives INCONCLUSIVE. A sham with losses is still MEASURED. Nothing here shows that a data session survived.
 
+## Detector probe
+
+In restart runs (`sham` and `term`) the phone also sends a second stream, 50 ms off the first. A closure rule is to read this stream, while the first stream stays the record of what happened. The endpoint echoes detector probes without logging them and the N3 capture ignores them, so the scored records and the scorer are unchanged. `sent-detector.ndjson` holds the stream and `detector.txt` reports when one echo, and three in a row, were first seen for probes sent after the command returned. It changes no verdict and no admission rule. A run with the detector carries more probe traffic than one without, so do not pool the two.
+
 ## N4 diagnostic
 
 A recorder in the SMF's network namespace saves the PFCP messages to `n4.ndjson`, and `n4.txt` says whether a session setup, a restore request and its accepting reply were seen for the phone's address. The restore must carry the same SMF session identifier as the setup. It changes no verdict and no admission rule, a failure only prints a warning, and a missing reply is not evidence that none was sent. A restore is expected only after a restart (`term`). The records contain session identifiers; keep them private. `python3 -I lab/net/n4.py report <run folder>` repeats the report.

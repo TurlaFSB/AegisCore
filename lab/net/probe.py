@@ -1,6 +1,7 @@
 """Phone-path probes: endpoint, fixed-rate sender and N3 capture. Standard library only."""
 import fcntl
 import json
+import math
 import select
 import socket
 import struct
@@ -9,6 +10,10 @@ import time
 
 PORT = 9000
 PREFIX = b"aegis "
+# The detector's probes are echoed but left out of the endpoint log and the N3
+# capture, so the records that score a run stay as they were without it.
+DETECT = b"detect "
+DETECT_OFFSET = 0.05    # seconds between the phone's grid and the detector's
 INTERVAL = 0.1
 DRAIN = 1.5
 ETH_P_ALL, SOL_PACKET, PACKET_STATISTICS, OUTGOING = 3, 263, 6, 4
@@ -28,6 +33,8 @@ def endpoint():
         if data.startswith(PREFIX):
             emit("received", token=data.decode(errors="replace"), src=peer[0], sport=peer[1])
             s.sendto(data, peer)
+        elif data.startswith(DETECT):
+            s.sendto(data, peer)
 
 
 def address_of(ifname):
@@ -36,7 +43,14 @@ def address_of(ifname):
     return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, request)[20:24])
 
 
-def send(dest, run, stream, ifname, slots):
+def aligned(soonest, phone_start):
+    """The first time at or after soonest that lies on the offset grid of a phone
+    sender whose start record has the monotonic time phone_start."""
+    first = phone_start + 0.2 + DETECT_OFFSET
+    return first + math.ceil((soonest - first) / INTERVAL) * INTERVAL
+
+
+def send(dest, run, stream, ifname, slots, phone_start=None):
     """Send one probe per 100 ms slot, whatever happens to earlier probes."""
     slots = int(slots)
     source = address_of(ifname)
@@ -69,12 +83,15 @@ def send(dest, run, stream, ifname, slots):
                 return
 
     start = time.monotonic() + 0.2
+    if phone_start is not None:
+        start = aligned(start, float(phone_start))
+    tag = (DETECT if stream == "detector" else PREFIX).decode()
     emit("start", stream=stream, src=source, sport=s.getsockname()[1], slots=slots,
          ifindex=socket.if_nametoindex(ifname))
     for seq in range(slots):
         planned = start + seq * INTERVAL
         receive_until(planned)
-        token = f"aegis {run} {stream} {seq}"
+        token = f"{tag}{run} {stream} {seq}"
         # Both clocks are read together: a slow send must not look like a clock jump.
         now, wall = time.monotonic(), time.time()
         status, error = "sent", None
