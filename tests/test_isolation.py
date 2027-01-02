@@ -91,8 +91,11 @@ class Isolation(unittest.TestCase):
             env = dict(os.environ, PATH=f"{fake.parent}:{os.environ['PATH']}", FAKE_CASE=case,
                        AEGIS_ALLOW_DIRTY="1")
             env.pop("KEEP", None)
-            return subprocess.run(["bash", str(net / "lab.sh"), *args], env=env, capture_output=True,
-                                  text=True, timeout=120)
+            result = subprocess.run(["bash", str(net / "lab.sh"), *args], env=env, capture_output=True,
+                                    text=True, timeout=120)
+            # The temporary folder goes away, so keep what the run left behind.
+            self.sealed = [(run / "SHA256SUMS").is_file() for run in Path(tmp).glob("runs/net-*")]
+            return result
 
     def test_unknown_arguments_stop_before_setup(self):
         for args in (["restart"], ["restart", "kill"], ["term"], ["restart", "term", "x"]):
@@ -117,6 +120,8 @@ class Isolation(unittest.TestCase):
                 self.assertIn("== probes", result.stdout, result.stderr)
                 # The fake sender fails, so this run never completes.
                 self.assertIn("evidence=incomplete", result.stdout)
+                # A failed run is sealed too, so it cannot be edited into a good one.
+                self.assertEqual(self.sealed, [True])
 
     def test_a_failed_route_listing_is_not_hidden(self):
         result = self.run_lab("inventory_fails")

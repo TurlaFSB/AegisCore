@@ -45,7 +45,7 @@ found=$(leftovers) || die "cannot list Docker containers and networks"
 
 id=$(date -u +%Y%m%dT%H%M%SZ)-$$
 run="$root/runs/net-$id"
-mkdir -p "$run"
+mkdir "$run" || die "cannot create a new run folder $run"
 { echo "$revision"; echo "$changes"; } >"$run/revision.txt"
 
 for image in "$OPEN5GS_IMAGE" "$UERANSIM_IMAGE" \
@@ -89,6 +89,8 @@ finish() {
         [[ $cleanup == ok ]] || status=2
     fi
     printf 'verdict=%s\nevidence=%s\ncleanup=%s\nexit=%s\n' "${verdict:-none}" "$evidence" "$cleanup" "$status" | tee "$run/summary.txt"
+    # Last write to the folder. An unsealed run is not admissible.
+    python3 -I "$here/evidence.py" seal "$run" || { echo "WARNING: run folder not sealed"; status=2; }
     echo "Evidence: $run"
     exit "$status"
 }

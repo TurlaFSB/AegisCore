@@ -50,6 +50,14 @@ It also requires no local send errors or skipped slots, 99th percentile send lat
 
 Exit status 0 is PASS, 1 is FAIL (trustworthy records show the path did not behave), 2 is INCONCLUSIVE (the records cannot be trusted), a lab that did not come up, or a failed teardown. `summary.txt` records the verdict, whether the container list and service logs were saved, and the teardown separately. `report.json` is written before the logs are saved and the lab is torn down, so it does not say on its own whether a run counts. Use a run only if `summary.txt` is complete, its exit status matches its verdict, `evidence=ok` and `cleanup=ok`, and the report names the same run. `evidence=ok` means the log commands succeeded, not that every service's log is complete; check `services.log` before relying on a service having logged nothing. `routes.txt` is for diagnosis; isolation rests on the lookups. A run with unsaved logs, an interrupted run, a validator result without its matching report, or a failed self-check is INCONCLUSIVE, never PASS or FAIL.
 
+The last step writes `SHA256SUMS` over every file in the run folder. Before using a run:
+
+```bash
+python3 lab/net/evidence.py verify runs/net-<id>
+```
+
+It prints ADMISSIBLE only if the files match the seal, the required records are there, `summary.txt` is complete with a usable verdict and the report belongs to that folder. Scoring a sealed run again prints the result and leaves `report.json` alone. The seal is not signed: it catches mistakes, not deliberate tampering. Runs made before the seal existed cannot be verified.
+
 ## Restart pilot
 
 ```bash

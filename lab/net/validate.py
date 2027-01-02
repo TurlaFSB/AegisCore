@@ -417,7 +417,13 @@ def validate(run):
 
 
 def save(run, report):
-    """Replace report.json atomically so an earlier PASS cannot survive."""
+    """Replace report.json atomically so an earlier PASS cannot survive.
+
+    A sealed run is left as it was: scoring it again only prints.
+    """
+    if (run / "SHA256SUMS").exists():
+        print("sealed run: report.json not rewritten")
+        return
     fd, name = tempfile.mkstemp(dir=run, prefix=".report-")
     with os.fdopen(fd, "w") as handle:
         json.dump(report.as_dict(), handle, indent=1)
