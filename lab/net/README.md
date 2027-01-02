@@ -56,7 +56,7 @@ The last step writes `SHA256SUMS` over every file in the run folder. Before usin
 python3 lab/net/evidence.py verify runs/net-<id>
 ```
 
-It prints ADMISSIBLE only if the files match the seal, the required records are there, `summary.txt` is complete with a usable verdict and the report belongs to that folder. Scoring a sealed run again prints the result and leaves `report.json` alone. The seal is not signed: it catches mistakes, not deliberate tampering. Runs made before the seal existed cannot be verified.
+It prints ADMISSIBLE only if the files match the seal, the records that mode needs are there, the run came from a clean commit, `summary.txt` has its four lines with a usable verdict, and scoring the records again gives exactly the saved report. Scoring a sealed run again prints the result and leaves `report.json` alone. The seal is not signed: it catches mistakes, not deliberate tampering. It also cannot show how the script itself ended or that no other attempt was made, so keep a list of every attempt. Runs made before the seal existed cannot be verified.
 
 ## Restart pilot
 

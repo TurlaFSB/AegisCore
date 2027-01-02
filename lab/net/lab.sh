@@ -88,9 +88,13 @@ finish() {
         dc down --volumes --remove-orphans >"$run/down.log" 2>&1 && left=$(leftovers) && [[ -z $left ]] && cleanup=ok
         [[ $cleanup == ok ]] || status=2
     fi
-    printf 'verdict=%s\nevidence=%s\ncleanup=%s\nexit=%s\n' "${verdict:-none}" "$evidence" "$cleanup" "$status" | tee "$run/summary.txt"
-    # Last write to the folder. An unsealed run is not admissible.
-    python3 -I "$here/evidence.py" seal "$run" || { echo "WARNING: run folder not sealed"; status=2; }
+    # The seal is the last write to the folder. An unsealed run is not admissible.
+    if printf 'verdict=%s\nevidence=%s\ncleanup=%s\nexit=%s\n' "${verdict:-none}" "$evidence" "$cleanup" "$status" | tee "$run/summary.txt"; then
+        python3 -I "$here/evidence.py" seal "$run" || { echo "WARNING: run folder not sealed"; status=2; }
+    else
+        echo "WARNING: summary not written; run folder not sealed"
+        status=2
+    fi
     echo "Evidence: $run"
     exit "$status"
 }
